@@ -21,6 +21,6 @@ npx skills add mrecek/skills -s drawio-diagrams -g -a cursor
 | Skill | Type | Description |
 |-------|------|-------------|
 | `greenfield` | Behavioral | First-principles design mode for building or rewriting documentation, skills, and code |
-| `drawio-diagrams` | Tool | Read, validate, and edit draw.io diagrams at the XML level |
+| `drawio-diagrams` | Tool | Draw, read, edit and fix draw.io diagrams, and convert Visio files |
 | `yt-transcript` | Tool | Format YouTube transcripts into markdown using yt-dlp with author chapters |
 | `handoff` | Behavioral | Preserve session context into structured handoff documents for seamless session transitions |

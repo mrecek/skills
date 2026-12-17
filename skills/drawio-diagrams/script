@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI utilities for reading and editing draw.io (.drawio/.xml) diagram files.
+"""Read, render, check and edit draw.io (.drawio/.xml) diagram files. drawio_build.py beside it makes new ones.
 
 Supports both storage modes for each <diagram> page:
 - uncompressed: <diagram><mxGraphModel>...</mxGraphModel></diagram>
@@ -8,16 +8,24 @@ Supports both storage modes for each <diagram> page:
 
 import argparse
 import base64
+import collections
+import copy
 import datetime as dt
+import difflib
+import html
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import urllib.parse
+import uuid
+import zipfile
 import xml.etree.ElementTree as ET
 import zlib
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
 def _die(message: str, code: int = 1) -> None:
@@ -39,7 +47,24 @@ def _write_xml(tree: ET.ElementTree, path: str) -> None:
         ET.indent(tree, space="  ")
     except Exception:
         pass
-    tree.write(path, encoding="utf-8", xml_declaration=False)
+    # Write beside the target and swap it in, so a failed write leaves the person's file as it was
+    path = os.path.realpath(path)
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        _die(f"{path} is read-only")
+    handle, temporary = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".drawio-", suffix=".tmp")
+    os.close(handle)
+    try:
+        tree.write(temporary, encoding="utf-8", xml_declaration=False)
+        if os.path.exists(path):
+            shutil.copymode(path, temporary)
+        else:
+            mask = os.umask(0)
+            os.umask(mask)
+            os.chmod(temporary, 0o666 & ~mask)
+        os.replace(temporary, path)
+    except BaseException:
+        os.remove(temporary)
+        raise
 
 
 def _norm_path(path: str) -> str:
@@ -135,7 +160,37 @@ def _parse_model(model_xml: str) -> ET.Element:
         _die(f"invalid mxGraphModel payload: {exc}")
     if model.tag != "mxGraphModel":
         _die(f"expected mxGraphModel root, got {model.tag}")
+    _lift_wrapped_cells(model)
     return model
+
+
+# A shape with custom properties or a link is stored as <object|UserObject id label><mxCell/></...>: the wrapper holds
+# the id and label. They are lifted onto the mxCell while a command works, and put back before writing.
+def _wrapped_cells(model: ET.Element) -> List[Tuple[ET.Element, ET.Element]]:
+    return [
+        (wrapper, cell)
+        for tag in ("object", "UserObject")
+        for wrapper in model.iter(tag)
+        for cell in wrapper.findall("mxCell")
+    ]
+
+
+def _lift_wrapped_cells(model: ET.Element) -> None:
+    for wrapper, cell in _wrapped_cells(model):
+        for wrapper_key, cell_key in (("id", "id"), ("label", "value")):
+            if wrapper.get(wrapper_key) is not None:
+                cell.set(cell_key, wrapper.get(wrapper_key, ""))
+
+
+def _model_to_xml(model: ET.Element) -> str:
+    wrapped = _wrapped_cells(model)
+    for wrapper, cell in wrapped:
+        for wrapper_key, cell_key in (("id", "id"), ("label", "value")):
+            if cell.get(cell_key) is not None:
+                wrapper.set(wrapper_key, cell.attrib.pop(cell_key))
+    text = ET.tostring(model, encoding="unicode")
+    _lift_wrapped_cells(model)
+    return text
 
 
 def _find_root(model: ET.Element) -> ET.Element:
@@ -155,7 +210,7 @@ def _page_records(tree: ET.ElementTree) -> List[Dict[str, object]]:
         model_xml, storage = _extract_model_xml(diagram)
         model = _parse_model(model_xml)
         graph_root = _find_root(model)
-        cells = graph_root.findall("mxCell")
+        cells = graph_root.findall(".//mxCell")
 
         vertex = sum(1 for c in cells if c.get("vertex") == "1")
         edge = sum(1 for c in cells if c.get("edge") == "1")
@@ -235,7 +290,9 @@ def _set_style_keys(
     for k, v in kv:
         if k in remove_set:
             continue
-        if k not in seen:
+        if k in seen:  # draw.io uses the last of a repeated key
+            filtered[seen[k]] = (k, v)
+        else:
             seen[k] = len(filtered)
             filtered.append((k, v))
 
@@ -251,11 +308,7 @@ def _set_style_keys(
 
 def _style_lookup(style: str) -> Tuple[List[str], Dict[str, str]]:
     bare, kv = _parse_style(style)
-    d: Dict[str, str] = {}
-    for k, v in kv:
-        if k not in d:
-            d[k] = v
-    return bare, d
+    return bare, dict(kv)
 
 
 def _parse_key_value_pairs(values: Optional[Sequence[str]], label: str) -> List[Tuple[str, str]]:
@@ -296,7 +349,7 @@ def _save_page_models(
 ) -> None:
     for idx, diagram in enumerate(diagrams, start=1):
         model, source_storage = page_models[idx]
-        model_xml = ET.tostring(model, encoding="unicode")
+        model_xml = _model_to_xml(model)
         target_storage = source_storage if storage_mode == "preserve" else storage_mode
         _set_diagram_model_xml(diagram, model_xml, target_storage)
 
@@ -308,14 +361,34 @@ def _apply_cell_edit(
     set_pairs: Sequence[Tuple[str, str]],
     remove_keys: Sequence[str],
     set_geom_pairs: Sequence[Tuple[str, str]],
+    replace_text: Optional[Sequence[Sequence[str]]] = None,
+    label_offset: Optional[Sequence[float]] = None,
+    ends: Sequence[Tuple[str, str]] = (),
 ) -> bool:
     before = ET.tostring(cell, encoding="unicode")
+
+    for old, new in replace_text or []:
+        current = cell.get("value") or ""
+        if old not in current:
+            _die(f"cell {cell.get('id')} does not contain {old!r}; its value is: {current}")
+        cell.set("value", current.replace(old, new))
 
     if set_value is not None:
         cell.set("value", set_value)
     if append_value is not None:
         current = cell.get("value") or ""
         cell.set("value", current + append_value)
+
+    if label_offset:
+        geometry = _geometry_element(cell, create=True)
+        assert geometry is not None
+        for point in geometry.findall("mxPoint[@as='offset']"):
+            geometry.remove(point)
+        x, y = label_offset
+        ET.SubElement(geometry, "mxPoint", {"x": f"{x:g}", "y": f"{y:g}", "as": "offset"})
+
+    for end, target in ends:
+        cell.set(end, target)
 
     if set_pairs or remove_keys:
         style = cell.get("style") or ""
@@ -340,7 +413,7 @@ def _ensure_change_request(
 ) -> None:
     if set_value is None and append_value is None and not set_pairs and not remove_keys and not set_geom_pairs:
         _die(
-            "no cell changes requested; provide --set-value, --append-value, "
+            "no cell changes requested; provide --replace-text, --set-value, --append-value, "
             "--set-style, --remove-style, or --set-geom"
         )
 
@@ -396,18 +469,6 @@ def _contrast_ratio(a: Tuple[int, int, int], b: Tuple[int, int, int]) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
-def _is_neutral(rgb: Tuple[int, int, int], tolerance: int = 18) -> bool:
-    r, g, b = rgb
-    return abs(r - g) <= tolerance and abs(g - b) <= tolerance and abs(r - b) <= tolerance
-
-
-def _normalize_hex(raw: str) -> Optional[str]:
-    rgb = _parse_hex_color(raw)
-    if rgb is None:
-        return None
-    return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
-
-
 def _cell_geometry(cell: ET.Element) -> Dict[str, Optional[float]]:
     geom = cell.find("mxGeometry")
     if geom is None:
@@ -427,8 +488,9 @@ def _cell_geometry(cell: ET.Element) -> Dict[str, Optional[float]]:
 
 def _cell_metrics(cell: ET.Element) -> Dict[str, Optional[float]]:
     geom = _cell_geometry(cell)
-    x = geom["x"]
-    y = geom["y"]
+    x, y = geom["x"], geom["y"]
+    if cell.find("mxGeometry") is not None:  # draw.io leaves out an x or y of 0
+        x, y = x or 0.0, y or 0.0
     width = geom["width"]
     height = geom["height"]
     right = None if x is None or width is None else x + width
@@ -447,6 +509,16 @@ def _cell_metrics(cell: ET.Element) -> Dict[str, Optional[float]]:
         "center_x": center_x,
         "center_y": center_y,
     }
+
+
+def _is_relative(cell: ET.Element) -> bool:
+    geometry = cell.find("mxGeometry")
+    return geometry is not None and geometry.get("relative") == "1"
+
+
+def _label_offset(cell: ET.Element) -> Optional[List[float]]:
+    point = cell.find("mxGeometry/mxPoint[@as='offset']")
+    return None if point is None else [float(point.get("x") or 0), float(point.get("y") or 0)]
 
 
 def _fmt_num(value: Optional[float]) -> str:
@@ -485,92 +557,6 @@ def _parse_geometry_pairs(values: Optional[Sequence[str]], label: str) -> List[T
             _die(f"{label} value for {key} must be numeric, got: {value}")
         pairs.append((key, value))
     return pairs
-
-
-def _find_cells_by_ids(
-    diagrams: Sequence[ET.Element],
-    page_models: Dict[int, Tuple[ET.Element, str]],
-    page: Optional[int],
-    target_ids: Sequence[str],
-) -> Dict[str, Tuple[int, ET.Element]]:
-    unique_ids: List[str] = []
-    seen: Set[str] = set()
-    for cid in target_ids:
-        if cid not in seen:
-            seen.add(cid)
-            unique_ids.append(cid)
-
-    matches: Dict[str, List[Tuple[int, ET.Element]]] = {cid: [] for cid in unique_ids}
-    selected_pages = _select_pages(diagrams, page)
-
-    for page_idx, _diagram in selected_pages:
-        model, _storage = page_models[page_idx]
-        for cell in model.findall(".//mxCell"):
-            cid = cell.get("id")
-            if cid in matches:
-                matches[cid].append((page_idx, cell))
-
-    out: Dict[str, Tuple[int, ET.Element]] = {}
-    page_hint = f" on page {page}" if page is not None else ""
-    missing = [cid for cid, found in matches.items() if not found]
-    if missing:
-        _die(f"missing cell id(s){page_hint}: {', '.join(missing)}")
-
-    duplicates = [cid for cid, found in matches.items() if len(found) > 1]
-    if duplicates:
-        _die(
-            "cell id(s) matched more than once across selected pages; narrow with --page: "
-            + ", ".join(duplicates)
-        )
-
-    for cid, found in matches.items():
-        out[cid] = found[0]
-    return out
-
-
-def _apply_geometry_edit(cell: ET.Element, set_pairs: Sequence[Tuple[str, str]]) -> bool:
-    if not set_pairs:
-        return False
-    before = ET.tostring(cell, encoding="unicode")
-    geom = _geometry_element(cell, create=True)
-    assert geom is not None
-    for key, value in set_pairs:
-        geom.set(key, value)
-    after = ET.tostring(cell, encoding="unicode")
-    return before != after
-
-
-def _coerce_axis_coordinate(axis: str, ref: Dict[str, Optional[float]], target: Dict[str, Optional[float]]) -> float:
-    if axis == "left":
-        if ref["left"] is None:
-            _die("reference cell is missing x geometry required for axis=left")
-        return float(ref["left"])
-    if axis == "right":
-        if ref["right"] is None or target["width"] is None:
-            _die("reference right edge or target width is missing geometry required for axis=right")
-        return float(ref["right"] - target["width"])
-    if axis == "center-x":
-        if ref["center_x"] is None or target["width"] is None:
-            _die("reference center_x or target width is missing geometry required for axis=center-x")
-        return float(ref["center_x"] - (target["width"] / 2.0))
-    if axis == "top":
-        if ref["top"] is None:
-            _die("reference cell is missing y geometry required for axis=top")
-        return float(ref["top"])
-    if axis == "bottom":
-        if ref["bottom"] is None or target["height"] is None:
-            _die("reference bottom edge or target height is missing geometry required for axis=bottom")
-        return float(ref["bottom"] - target["height"])
-    if axis == "center-y":
-        if ref["center_y"] is None or target["height"] is None:
-            _die("reference center_y or target height is missing geometry required for axis=center-y")
-        return float(ref["center_y"] - (target["height"] / 2.0))
-    _die(f"unsupported axis: {axis}")
-    raise AssertionError("unreachable")
-
-
-def _format_coordinate(value: float) -> str:
-    return str(int(value)) if float(value).is_integer() else f"{value:.2f}"
 
 
 def _truncate(value: str, limit: int) -> str:
@@ -653,37 +639,20 @@ def _resolve_theme_functions(raw: str) -> str:
     return updated
 
 
-def _clean_inline_css_properties(raw: str, remove_keys: Set[str]) -> str:
-    if "style=" not in raw.lower():
-        return raw
+def _drop_inline_background(raw: str) -> str:
+    """Remove background-color from inline styles and leave every other character alone. A ";" can end an entity."""
+    background = re.compile(r"(?<![\w-])background-color\s*:(?:&#?\w+;|[^;])*;?\s*", re.IGNORECASE)
 
-    pattern = re.compile(r"""style=(["'])(.*?)\1""", re.IGNORECASE | re.DOTALL)
+    def repl(match: "re.Match[str]") -> str:
+        css = background.sub("", match[2])
+        return f"style={match[1]}{css}{match[1]}" if css.strip() else ""
 
-    def repl(match: re.Match[str]) -> str:
-        quote = match.group(1)
-        css = match.group(2)
-        kept: List[str] = []
-        for token in css.split(";"):
-            decl = token.strip()
-            if not decl:
-                continue
-            if ":" not in decl:
-                kept.append(decl)
-                continue
-            key, value = decl.split(":", 1)
-            if key.strip().lower() in remove_keys:
-                continue
-            kept.append(f"{key.strip()}: {value.strip()}")
-        if not kept:
-            return ""
-        return f"style={quote}{'; '.join(kept)};{quote}"
-
-    return pattern.sub(repl, raw)
+    return re.sub(r"""style=(["'])(.*?)\1""", repl, raw, flags=re.IGNORECASE | re.DOTALL)
 
 
 def _normalize_html_value_for_light(raw: str) -> str:
     updated = _resolve_theme_functions(raw)
-    updated = _clean_inline_css_properties(updated, {"background-color"})
+    updated = _drop_inline_background(updated)
     return updated
 
 
@@ -702,11 +671,13 @@ def _inherits_theme_defaults(cell: ET.Element, bare: Sequence[str], style_map: D
         return False
     if "edgeLabel" in bare:
         return False
+    shape = (style_map.get("shape") or "").strip()
+    if shape.startswith("stencil"):
+        return "strokeColor" not in style_map and style_map.get("strokeOpacity") != "0"
     if "fillColor" in style_map or "strokeColor" in style_map:
         return False
 
-    shape = (style_map.get("shape") or "").strip()
-    if not shape:
+    if {"text", "group"} & set(bare) or not (bare or style_map):
         return False
 
     if shape in {"image", "partialRectangle", "table", "tableRow", "text"}:
@@ -752,7 +723,7 @@ def cmd_list_cells(args: argparse.Namespace) -> int:
         graph_root = _find_root(model)
         page_name = diagram.get("name") or f"Page {page_idx}"
 
-        for cell in graph_root.findall("mxCell"):
+        for cell in graph_root.findall(".//mxCell"):
             if not keep_kind(cell):
                 continue
 
@@ -769,6 +740,8 @@ def cmd_list_cells(args: argparse.Namespace) -> int:
 
             geom = _cell_geometry(cell)
             metrics = _cell_metrics(cell)
+            if _is_relative(cell):  # an arrow's or its label's x and y are places along the line, not on the page
+                metrics = dict.fromkeys(metrics)
             w = geom["width"]
             h = geom["height"]
 
@@ -799,7 +772,9 @@ def cmd_list_cells(args: argparse.Namespace) -> int:
                     "bottom": metrics["bottom"],
                     "center_x": metrics["center_x"],
                     "center_y": metrics["center_y"],
-                    "geometry": metrics,
+                    "source": cell.get("source"),
+                    "target": cell.get("target"),
+                    "label_offset": _label_offset(cell),
                     "value": value,
                     "style": style,
                 }
@@ -846,292 +821,6 @@ def cmd_list_cells(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_measure(args: argparse.Namespace) -> int:
-    if not args.cell_id:
-        _die("measure requires at least one --cell-id")
-
-    tree = _read_xml(args.input)
-    root = tree.getroot()
-    diagrams = _get_diagrams(root)
-    page_models = _load_page_models(diagrams)
-    matched = _find_cells_by_ids(diagrams, page_models, args.page, args.cell_id)
-
-    rows: List[Dict[str, object]] = []
-    for cid in args.cell_id:
-        if cid not in matched:
-            continue
-        page_idx, cell = matched[cid]
-        rows.append(
-            {
-                "page": page_idx,
-                "id": cid,
-                "parent": cell.get("parent") or "",
-                "metrics": _cell_metrics(cell),
-                "value": cell.get("value") or "",
-            }
-        )
-
-    if args.json:
-        print(json.dumps(rows, indent=2))
-        return 0
-
-    header = ["page", "id", "x", "y", "w", "h", "cx", "cy", "right", "bottom", "parent", "value"]
-    text_rows: List[List[str]] = []
-    for row in rows:
-        metrics = row["metrics"]
-        assert isinstance(metrics, dict)
-        text_rows.append(
-            [
-                str(row["page"]),
-                str(row["id"]),
-                _fmt_num(metrics["x"]),
-                _fmt_num(metrics["y"]),
-                _fmt_num(metrics["width"]),
-                _fmt_num(metrics["height"]),
-                _fmt_num(metrics["center_x"]),
-                _fmt_num(metrics["center_y"]),
-                _fmt_num(metrics["right"]),
-                _fmt_num(metrics["bottom"]),
-                str(row["parent"]),
-                _truncate(str(row["value"]), 48),
-            ]
-        )
-
-    widths = [len(h) for h in header]
-    for row in text_rows:
-        for i, cell in enumerate(row):
-            widths[i] = max(widths[i], len(cell))
-
-    def fmt(row: Sequence[str]) -> str:
-        return "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row))
-
-    print(fmt(header))
-    print(fmt(["-" * w for w in widths]))
-    for row in text_rows:
-        print(fmt(row))
-    return 0
-
-
-def cmd_align(args: argparse.Namespace) -> int:
-    _guard_output_path(args.input, args.output, args.in_place, args.force)
-    if not args.cell_id:
-        _die("align requires at least one --cell-id")
-
-    tree = _read_xml(args.input)
-    root = tree.getroot()
-    diagrams = _get_diagrams(root)
-    page_models = _load_page_models(diagrams)
-
-    target_ids: List[str] = []
-    seen: Set[str] = set()
-    for cid in args.cell_id:
-        if cid not in seen:
-            seen.add(cid)
-            target_ids.append(cid)
-
-    targets = _find_cells_by_ids(diagrams, page_models, args.page, target_ids)
-
-    reference_cells: Dict[str, Dict[str, Optional[float]]] = {}
-    if args.to_cell:
-        ref_match = _find_cells_by_ids(diagrams, page_models, args.page, [args.to_cell])
-        ref_page, ref_cell = ref_match[args.to_cell]
-        ref_metrics = _cell_metrics(ref_cell)
-        for cid in target_ids:
-            target_page, _target_cell = targets[cid]
-            if target_page != ref_page:
-                _die("align reference and target cells must be on the same page")
-            reference_cells[cid] = ref_metrics
-    else:
-        for cid in target_ids:
-            page_idx, cell = targets[cid]
-            parent_id = cell.get("parent")
-            if not parent_id:
-                _die(f"cell {cid} has no parent; cannot use --to-parent")
-            model, _storage = page_models[page_idx]
-            parent = model.find(f".//mxCell[@id='{parent_id}']")
-            if parent is None:
-                _die(f"parent cell {parent_id} for {cid} was not found on page {page_idx}")
-            reference_cells[cid] = _cell_metrics(parent)
-
-    modified = 0
-    changes: List[str] = []
-    target_attr = "x" if args.axis in {"left", "right", "center-x"} else "y"
-
-    for cid in target_ids:
-        _page_idx, cell = targets[cid]
-        geom = _geometry_element(cell)
-        if geom is None:
-            _die(f"cell {cid} has no mxGeometry; cannot align")
-        if geom.get("relative") == "1":
-            _die(f"cell {cid} uses relative geometry; align currently supports absolute-position cells only")
-
-        target_metrics = _cell_metrics(cell)
-        reference_metrics = reference_cells[cid]
-        new_value = _coerce_axis_coordinate(args.axis, reference_metrics, target_metrics) + args.offset
-        new_raw = _format_coordinate(new_value)
-        old_raw = geom.get(target_attr)
-        old_num = None if old_raw is None else float(old_raw)
-
-        if old_num is None or abs(old_num - new_value) > 1e-9:
-            if _apply_geometry_edit(cell, [(target_attr, new_raw)]):
-                modified += 1
-                changes.append(f"{cid}: {target_attr} {old_raw if old_raw is not None else '<unset>'} -> {new_raw}")
-
-    _save_page_models(diagrams, page_models, args.storage)
-
-    if args.dry_run:
-        print(
-            f"dry-run: aligned {len(target_ids)} cell(s) on axis={args.axis} "
-            f"to {'cell ' + args.to_cell if args.to_cell else 'each cell parent'}; "
-            f"would modify {modified} cell(s)"
-        )
-        for change in changes[:20]:
-            print(f"- {change}")
-        return 0
-
-    backup_path = _write_with_optional_backup(tree, args.output, args.backup)
-    msg = (
-        f"aligned {len(target_ids)} cell(s) on axis={args.axis} "
-        f"to {'cell ' + args.to_cell if args.to_cell else 'each cell parent'}; "
-        f"modified {modified} cell(s), wrote {len(diagrams)} page(s) to {args.output}"
-    )
-    if backup_path:
-        msg += f"; backup={backup_path}"
-    print(msg)
-    return 0
-
-
-def cmd_distribute(args: argparse.Namespace) -> int:
-    _guard_output_path(args.input, args.output, args.in_place, args.force)
-    if not args.cell_id:
-        _die("distribute requires at least one --cell-id")
-
-    target_ids: List[str] = []
-    seen: Set[str] = set()
-    for cid in args.cell_id:
-        if cid not in seen:
-            seen.add(cid)
-            target_ids.append(cid)
-
-    if len(target_ids) < 3:
-        _die("distribute requires at least 3 unique --cell-id values")
-
-    tree = _read_xml(args.input)
-    root = tree.getroot()
-    diagrams = _get_diagrams(root)
-    page_models = _load_page_models(diagrams)
-    targets = _find_cells_by_ids(diagrams, page_models, args.page, target_ids)
-
-    ordered: List[Tuple[str, ET.Element, Dict[str, Optional[float]]]] = []
-    sort_key_name = "left" if args.axis == "horizontal" else "top"
-    if args.mode == "center":
-        sort_key_name = "center_x" if args.axis == "horizontal" else "center_y"
-
-    for cid in target_ids:
-        _page_idx, cell = targets[cid]
-        geom = _geometry_element(cell)
-        if geom is None:
-            _die(f"cell {cid} has no mxGeometry; cannot distribute")
-        if geom.get("relative") == "1":
-            _die(f"cell {cid} uses relative geometry; distribute currently supports absolute-position cells only")
-
-        metrics = _cell_metrics(cell)
-        required = ["x", "width"] if args.axis == "horizontal" else ["y", "height"]
-        for key in required:
-            if metrics[key] is None:
-                _die(f"cell {cid} is missing geometry required for axis={args.axis}: {key}")
-        if metrics[sort_key_name] is None:
-            _die(f"cell {cid} is missing geometry required for sorting: {sort_key_name}")
-        ordered.append((cid, cell, metrics))
-
-    ordered.sort(key=lambda item: float(item[2][sort_key_name]))  # type: ignore[arg-type]
-
-    modified = 0
-    changes: List[str] = []
-
-    if args.axis == "horizontal":
-        attr = "x"
-        size_key = "width"
-        start_edge_key = "left"
-        end_edge_key = "right"
-        center_key = "center_x"
-    else:
-        attr = "y"
-        size_key = "height"
-        start_edge_key = "top"
-        end_edge_key = "bottom"
-        center_key = "center_y"
-
-    if args.mode == "gap":
-        start = ordered[0][2][start_edge_key]
-        end = ordered[-1][2][end_edge_key]
-        if start is None or end is None:
-            _die("cannot compute distribution span; boundary cells are missing geometry")
-
-        occupied = 0.0
-        for cid, _cell, metrics in ordered:
-            size = metrics[size_key]
-            if size is None:
-                _die(f"cell {cid} is missing geometry required for mode=gap: {size_key}")
-            occupied += float(size)
-
-        gap = (float(end) - float(start) - occupied) / (len(ordered) - 1)
-        cursor = float(start)
-        target_positions: Dict[str, float] = {}
-        for cid, _cell, metrics in ordered:
-            target_positions[cid] = cursor
-            size = metrics[size_key]
-            assert size is not None
-            cursor += float(size) + gap
-    else:
-        start = ordered[0][2][center_key]
-        end = ordered[-1][2][center_key]
-        if start is None or end is None:
-            _die("cannot compute distribution span; boundary cells are missing center geometry")
-
-        step = (float(end) - float(start)) / (len(ordered) - 1)
-        target_positions = {}
-        for idx, (cid, _cell, metrics) in enumerate(ordered):
-            size = metrics[size_key]
-            if size is None:
-                _die(f"cell {cid} is missing geometry required for mode=center: {size_key}")
-            center = float(start) + (step * idx)
-            target_positions[cid] = center - (float(size) / 2.0)
-
-    for cid, cell, _metrics in ordered[1:-1]:
-        geom = _geometry_element(cell)
-        assert geom is not None
-        new_value = target_positions[cid]
-        new_raw = _format_coordinate(new_value)
-        old_raw = geom.get(attr)
-        old_num = None if old_raw is None else float(old_raw)
-        if old_num is None or abs(old_num - new_value) > 1e-9:
-            if _apply_geometry_edit(cell, [(attr, new_raw)]):
-                modified += 1
-                changes.append(f"{cid}: {attr} {old_raw if old_raw is not None else '<unset>'} -> {new_raw}")
-
-    _save_page_models(diagrams, page_models, args.storage)
-
-    if args.dry_run:
-        print(
-            f"dry-run: distributed {len(target_ids)} cell(s) on axis={args.axis} mode={args.mode}; "
-            f"would modify {modified} interior cell(s)"
-        )
-        for change in changes[:20]:
-            print(f"- {change}")
-        return 0
-
-    backup_path = _write_with_optional_backup(tree, args.output, args.backup)
-    msg = (
-        f"distributed {len(target_ids)} cell(s) on axis={args.axis} mode={args.mode}; "
-        f"modified {modified} interior cell(s), wrote {len(diagrams)} page(s) to {args.output}"
-    )
-    if backup_path:
-        msg += f"; backup={backup_path}"
-    print(msg)
-    return 0
-
-
 def cmd_convert_storage(args: argparse.Namespace) -> int:
     _guard_output_path(args.input, args.output, args.in_place, args.force)
     tree = _read_xml(args.input)
@@ -1157,52 +846,6 @@ def cmd_convert_storage(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_set_cell(args: argparse.Namespace) -> int:
-    _guard_output_path(args.input, args.output, args.in_place, args.force)
-    tree = _read_xml(args.input)
-    root = tree.getroot()
-    diagrams = _get_diagrams(root)
-
-    set_pairs = _parse_key_value_pairs(args.set_style, "--set-style")
-    set_geom_pairs = _parse_geometry_pairs(args.set_geom, "--set-geom")
-    remove_keys = args.remove_style or []
-    _ensure_change_request(args.set_value, args.append_value, set_pairs, remove_keys, set_geom_pairs)
-
-    page_models = _load_page_models(diagrams)
-
-    matched = 0
-    modified = 0
-
-    for page_idx, _diagram in _select_pages(diagrams, args.page):
-        model, _storage = page_models[page_idx]
-        for cell in model.findall(".//mxCell"):
-            if cell.get("id") != args.cell_id:
-                continue
-            matched += 1
-            if _apply_cell_edit(cell, args.set_value, args.append_value, set_pairs, remove_keys, set_geom_pairs):
-                modified += 1
-
-    if matched == 0:
-        page_hint = f" on page {args.page}" if args.page is not None else ""
-        _die(f"cell id '{args.cell_id}' not found{page_hint}")
-
-    _save_page_models(diagrams, page_models, args.storage)
-
-    if args.dry_run:
-        print(
-            f"dry-run: matched {matched} cell(s), would modify {modified} cell(s), "
-            f"would write {len(diagrams)} page(s) to {args.output}"
-        )
-        return 0
-
-    backup_path = _write_with_optional_backup(tree, args.output, args.backup)
-    msg = f"matched {matched} cell(s), modified {modified} cell(s), wrote {len(diagrams)} page(s) to {args.output}"
-    if backup_path:
-        msg += f"; backup={backup_path}"
-    print(msg)
-    return 0
-
-
 def cmd_set_cells(args: argparse.Namespace) -> int:
     _guard_output_path(args.input, args.output, args.in_place, args.force)
     tree = _read_xml(args.input)
@@ -1222,7 +865,8 @@ def cmd_set_cells(args: argparse.Namespace) -> int:
     set_pairs = _parse_key_value_pairs(args.set_style, "--set-style")
     set_geom_pairs = _parse_geometry_pairs(args.set_geom, "--set-geom")
     remove_keys = args.remove_style or []
-    _ensure_change_request(args.set_value, args.append_value, set_pairs, remove_keys, set_geom_pairs)
+    if not (args.replace_text or args.label_offset or args.source or args.target):
+        _ensure_change_request(args.set_value, args.append_value, set_pairs, remove_keys, set_geom_pairs)
 
     page_models = _load_page_models(diagrams)
 
@@ -1236,10 +880,23 @@ def cmd_set_cells(args: argparse.Namespace) -> int:
             cid = cell.get("id")
             if cid not in seen:
                 continue
+            for end in (args.source, args.target):
+                if end and not any(c.get("id") == end for c in model.iter("mxCell")):
+                    _die(f"page {page_idx} has no cell {end!r} to attach to")
             matched += 1
             if cid is not None:
                 matched_ids.add(cid)
-            if _apply_cell_edit(cell, args.set_value, args.append_value, set_pairs, remove_keys, set_geom_pairs):
+            if _apply_cell_edit(
+                cell,
+                args.set_value,
+                args.append_value,
+                set_pairs,
+                remove_keys,
+                set_geom_pairs,
+                args.replace_text,
+                args.label_offset,
+                [(end, getattr(args, end)) for end in ("source", "target") if getattr(args, end)],
+            ):
                 modified += 1
 
     missing_ids = [cid for cid in target_ids if cid not in matched_ids]
@@ -1307,6 +964,9 @@ def _style_lint_findings(page_idx: int, cell: ET.Element) -> List[str]:
         if fill and fill not in {"none", "transparent", "default"}:
             findings.append(f"page {page_idx}: edgeLabel {cid} has fillColor={fill}; prefer fillColor=none")
 
+    if cell.get("edge") == "1" and _plain_text(value) and "labelBackgroundColor" not in style_map:
+        findings.append(f"page {page_idx}: arrow {cid} has text but no explicit labelBackgroundColor=none")
+
     font_raw = style_map.get("fontColor")
     fill_raw = style_map.get("fillColor")
     has_label = bool(value.strip())
@@ -1332,7 +992,7 @@ def _style_lint_findings(page_idx: int, cell: ET.Element) -> List[str]:
                             f"page {page_idx}: cell {cid} uses dark fillColor={fill_l} without explicit fontColor"
                         )
 
-    if _is_text_label_shape(bare, style_map) and not font_raw:
+    if _is_text_label_shape(bare, style_map) and not font_raw and _plain_text(value):
         fill_l = (fill_raw or "").strip().lower()
         if fill_l in {"", "none", "transparent", "default"}:
             findings.append(
@@ -1349,7 +1009,7 @@ def _style_lint_findings(page_idx: int, cell: ET.Element) -> List[str]:
         findings.append(f"page {page_idx}: cell {cid} uses imageBackground=default")
 
     if _inherits_theme_defaults(cell, bare, style_map):
-        shape = style_map.get("shape") or "<unknown-shape>"
+        shape = _truncate(style_map.get("shape") or "rectangle", 40)
         findings.append(
             f"page {page_idx}: cell {cid} shape={shape} has no explicit fillColor/strokeColor and may inherit theme defaults"
         )
@@ -1367,6 +1027,903 @@ def _style_lint_findings(page_idx: int, cell: ET.Element) -> List[str]:
     return findings
 
 
+def _overlap_findings(page_idx: int, cells: Sequence[ET.Element]) -> List[str]:
+    """Report sibling shapes that partly cover each other. One fully inside another is a container, so it passes."""
+    boxes: List[Tuple[str, str, float, float, float, float]] = []
+    for cell in cells:
+        m = _cell_metrics(cell)
+        sides = (m["left"], m["top"], m["right"], m["bottom"])
+        if cell.get("vertex") != "1" or None in sides or "edgeLabel" in (cell.get("style") or ""):
+            continue
+        boxes.append((cell.get("parent") or "", cell.get("id") or "", *sides))  # type: ignore[arg-type]
+
+    findings = []
+    for i, (parent, cid, l1, t1, r1, b1) in enumerate(boxes):
+        for parent2, cid2, l2, t2, r2, b2 in boxes[i + 1 :]:
+            if parent != parent2 or min(r1, r2) - max(l1, l2) <= 1 or min(b1, b2) - max(t1, t2) <= 1:
+                continue
+            first_in_second = l1 >= l2 and t1 >= t2 and r1 <= r2 and b1 <= b2
+            second_in_first = l2 >= l1 and t2 >= t1 and r2 <= r1 and b2 <= b1
+            if not (first_in_second or second_in_first):
+                findings.append(f"{cid} and {cid2}")
+    if not findings:
+        return []
+    return [f"page {page_idx}: {len(findings)} pair(s) of shapes partly overlap, which can be intended: {'; '.join(findings)}"]
+
+
+def _origin_finder(cells: Sequence[ET.Element]) -> Callable[[Optional[str]], Tuple[float, float]]:
+    """Give a cell's top left corner on the page; its own coordinates start from the group it sits in."""
+    by_id = {cell.get("id"): cell for cell in cells if cell.get("id")}
+    origins: Dict[Optional[str], Tuple[float, float]] = {}
+
+    def origin(cid: Optional[str]) -> Tuple[float, float]:
+        if cid not in origins:
+            cell = by_id.get(cid)
+            origins[cid] = (0.0, 0.0)
+            if cell is not None:
+                up, m = origin(cell.get("parent")), _cell_metrics(cell)
+                inside = cell.get("vertex") == "1" and not _is_relative(cell)
+                origins[cid] = (up[0] + (m["x"] or 0), up[1] + (m["y"] or 0)) if inside else up
+        return origins[cid]
+
+    return origin
+
+
+def _is_solid(cell: ET.Element) -> bool:
+    """Whether a shape hides what is behind it. draw.io fills a shape that names no fill, except text, images and groups."""
+    bare, look = _style_lookup(cell.get("style") or "")
+    unfilled = {"text", "image", "group", "curlyBracket", "line"} & {*bare, look.get("shape")} or not (bare or look)
+    if look.get("fillColor", "none" if unfilled else "default") == "none":
+        return False
+    try:
+        return float(look.get("opacity", 100)) * float(look.get("fillOpacity", 100)) >= 9000
+    except ValueError:
+        return True
+
+
+def _hidden_text(cells: Sequence[ET.Element]) -> List[str]:
+    """Find shapes whose text is behind a filled shape drawn later."""
+    origin = _origin_finder(cells)
+    children: Dict[Optional[str], List[ET.Element]] = {}
+    for cell in cells:
+        children.setdefault(cell.get("parent"), []).append(cell)
+    boxes = []
+
+    def walk(parent: Optional[str]) -> None:
+        for cell in children.get(parent, []):
+            if not cell.get("id"):
+                continue
+            m, (x, y) = _cell_metrics(cell), origin(cell.get("id"))
+            if cell.get("vertex") == "1" and not _is_relative(cell) and m["width"] and m["height"]:
+                boxes.append((cell, x, y, m["width"], m["height"]))
+            if cell.get("id") and cell.get("id") != parent:
+                walk(cell.get("id"))
+
+    walk(None)
+    findings = []
+    for n, (cell, x, y, w, h) in enumerate(boxes):
+        text = _plain_text(cell.get("value") or "")
+        _, styles = _style_lookup(cell.get("style") or "")
+        if not text or _is_lane(cell) or styles.get("verticalAlign", "middle") != "middle" or not _label_on_shape(styles):
+            continue
+        for cover, cx, cy, cw, ch in boxes[n + 1 :]:
+            solid = _is_solid(cover)
+            if solid and cx < x + w / 2 < cx + cw and cy < y + h / 2 < cy + ch:
+                findings.append(f"text of {cell.get('id')} {_truncate(text, 40)!r} is behind {cover.get('id')}")
+                break
+    return findings
+
+
+def _plain_text(value: str) -> str:
+    # Text pasted from draw.io itself can carry a whole hidden copy of its XML
+    value = re.sub(r"<(\w+)[^>]*font-size:\s*0(?:px)?[;\"'][^>]*>.*?</\1>", "", value, flags=re.S | re.I)
+    text = re.sub(r"<br\s*/?>|</?(?:div|p|li|tr|h\d)\b[^>]*>", " | ", value, flags=re.I)
+    text = html.unescape(re.sub(r"<[^>]+>", "", text)).replace("\xad", "")
+    return re.sub(r"(\s*\|\s*)+", " | ", re.sub(r"\s+", " ", text)).strip(" |")
+
+
+def cmd_outline(args: argparse.Namespace) -> int:
+    """Print each page as reading text: shapes nested by container, then each connector with its label."""
+    diagrams = _get_diagrams(_read_xml(args.input).getroot())
+    page_models = _load_page_models(diagrams)
+    for page_idx, diagram in _select_pages(diagrams, args.page):
+        cells = page_models[page_idx][0].findall(".//mxCell")
+        by_id = {c.get("id"): c for c in cells if c.get("id")}
+        children: Dict[Optional[str], List[ET.Element]] = {}
+        for cell in cells:
+            children.setdefault(cell.get("parent"), []).append(cell)
+
+        origin = _origin_finder(cells)
+
+        def nearest(edge: ET.Element, end: str) -> Optional[ET.Element]:
+            """The shape at a loose arrow end. A converted Visio file often has arrows that only touch their shapes."""
+            point = edge.find(f"mxGeometry/mxPoint[@as='{end}Point']")
+            if point is None:
+                return None
+            ox, oy = origin(edge.get("parent"))
+            px, py = ox + float(point.get("x") or 0), oy + float(point.get("y") or 0)
+            hits = []
+            for n, cell in enumerate(cells):
+                m = _cell_metrics(cell)
+                if cell.get("vertex") != "1" or _is_relative(cell) or not m["width"] or not m["height"]:
+                    continue
+                if label(cell).startswith("["):
+                    continue
+                x, y = origin(cell.get("id"))
+                gap = max(x - px, px - x - m["width"], y - py, py - y - m["height"], 0)
+                if gap <= 25:
+                    hits.append((gap > 8, m["width"] * m["height"], n))
+            return cells[min(hits)[2]] if hits else None
+
+        def end_name(edge: ET.Element, end: str) -> str:
+            cell = by_id.get(edge.get(end))
+            loose = cell is None
+            if loose:
+                cell = nearest(edge, end)
+            name = _truncate(label(cell).replace(" | ", " "), 60)
+            if cell is not None and names.count(label(cell)) > 1:
+                name += f" [{cell.get('id')}]"
+            return f"~{name}" if loose and cell is not None else name
+
+        def label(cell: Optional[ET.Element]) -> str:
+            if cell is None:
+                return "(not attached)"
+            own = _plain_text(cell.get("value") or "")
+            if own:
+                return own
+            inner = [_plain_text(c.get("value") or "") for c in children.get(cell.get("id"), [])]
+            joined = " / ".join(t for t in inner if t)
+            if joined and cell.get("id"):
+                return joined
+            # An unlabeled icon inside a labeled group goes by the group's name
+            parent = by_id.get(cell.get("parent"))
+            if cell.get("edge") != "1" and parent is not None and parent is not cell and parent.get("vertex") == "1":
+                return label(parent)
+            return f"[{cell.get('id')}]"
+
+        names = [label(cell) for cell in cells if cell.get("vertex") == "1"]
+
+        print(f"# Page {page_idx}: {diagram.get('name') or ''}")
+
+        def walk(parent: Optional[str], depth: int) -> None:
+            for cell in children.get(parent, []):
+                if cell.get("edge") == "1":
+                    continue
+                text = _plain_text(cell.get("value") or "")
+                if text:
+                    print(f"{'  ' * depth}- {_truncate(text, 600)}  [{cell.get('id')}]")
+                image = _style_lookup(cell.get("style") or "")[1].get("image")
+                if image and not text:
+                    name = "embedded" if image.startswith("data:") else os.path.basename(image)
+                    print(f"{'  ' * depth}- (image: {name})  [{cell.get('id')}]")
+                if cell.get("visible") == "0":
+                    print(f"{'  ' * depth}- (hidden, with everything in it)  [{cell.get('id')}]")
+                if cell.get("id") and cell.get("id") != parent:
+                    walk(cell.get("id"), depth + 1 if text or cell.get("visible") == "0" else depth)
+
+        for parent in [None, *(p for p in children if p and p not in by_id)]:
+            if parent:
+                print(f"(their parent {parent} is missing)")
+            walk(parent, 0)
+        edges = [c for c in cells if c.get("edge") == "1"]
+        if edges:
+            print("Connectors (~ marks an end that is not attached, with the nearest shape):")
+        for edge in edges:
+            labels = [c for c in children.get(edge.get("id"), []) if _plain_text(c.get("value") or "")]
+            text = label(edge)
+            suffix = "" if text.startswith("[") else f": {text}"
+            if labels:
+                suffix += "  [label " + ", ".join(str(c.get("id")) for c in labels) + "]"
+            print(f"- {end_name(edge, 'source')} -> {end_name(edge, 'target')}{suffix}  [{edge.get('id')}]")
+        print()
+    return 0
+
+
+def _find_app() -> str:
+    candidates = [
+        os.environ.get("DRAWIO_APP"),
+        "/Applications/draw.io.app/Contents/MacOS/draw.io",
+        shutil.which("drawio"),
+        shutil.which("draw.io"),
+        os.path.join(os.environ.get("PROGRAMFILES", ""), "draw.io", "draw.io.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    _die("draw.io desktop app not found; install it or set DRAWIO_APP to its executable")
+    return ""
+
+
+def cmd_icons(args: argparse.Namespace) -> int:
+    """List the built-in icons whose path contains every word, read from the app's own archive."""
+    app = os.path.realpath(_find_app())
+    folder = os.path.dirname(app)
+    archives = [os.path.join(folder, *p, "app.asar") for p in (("..", "Resources"), ("resources",))]
+    archive = next((p for p in archives if os.path.exists(p)), None)
+    if archive is None:
+        _die(f"no app.asar beside {app}")
+    with open(archive, "rb") as file:  # type: ignore[arg-type]
+        file.seek(12)
+        size = int.from_bytes(file.read(4), "little")
+        tree = json.loads(file.read(size))
+    paths: List[str] = []
+
+    def walk(node: Dict[str, Any], path: str) -> None:
+        for name, child in node.get("files", {}).items():
+            if "files" in child:
+                walk(child, f"{path}/{name}")
+            elif "/img/lib/" in f"{path}/" and name.endswith((".svg", ".png")):
+                paths.append("img/lib/" + f"{path}/{name}".split("/img/lib/", 1)[1])
+
+    walk(tree, "")
+    words = [w.lower() for w in args.word]
+    found = sorted({p for p in paths if all(w in p.lower() for w in words)})
+    print("\n".join(found[:60]) or "no icon matches; try one shorter word")
+    if len(found) > 60:
+        print(f"... {len(found) - 60} more; add a word to narrow")
+    return 0
+
+
+def _run_app(app_args: Sequence[str], output: str) -> None:
+    """Run an export. The app can exit 0 without writing, so the output file is the proof."""
+    if os.path.exists(output):
+        os.remove(output)
+    try:
+        done = subprocess.run([_find_app(), *app_args, "-o", output], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        _die("the draw.io app did not finish within 120 seconds")
+    if not os.path.exists(output):
+        _die(f"the draw.io app wrote nothing: {(done.stderr or done.stdout).strip()[-800:]}")
+
+
+VISIO = "{http://schemas.microsoft.com/office/visio/2012/main}"
+VISIO_INCH = 101.6  # pixels the importer draws an inch as
+OFFICE_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def _visio_pages(archive: zipfile.ZipFile) -> List[Tuple[ET.Element, bool]]:
+    """The page parts of a .vsdx, in page order, each with whether it sits on a background page."""
+    targets = {
+        rel.get("Id"): rel.get("Target") for rel in ET.fromstring(archive.read("visio/pages/_rels/pages.xml.rels"))
+    }
+    index = ET.fromstring(archive.read("visio/pages/pages.xml"))
+    return [
+        (
+            ET.fromstring(archive.read(f"visio/pages/{targets[rel.get(f'{OFFICE_REL}id')]}")),
+            page.get("BackPage") is not None,
+        )
+        for page in index
+        for rel in page.iter(f"{VISIO}Rel")
+    ]
+
+
+def _visio_masters(archive: zipfile.ZipFile) -> Dict[str, Dict[str, ET.Element]]:
+    """Each master's shapes by id, with the outermost one under ""."""
+    if "visio/masters/masters.xml" not in archive.namelist():
+        return {}
+    targets = {
+        rel.get("Id"): rel.get("Target") for rel in ET.fromstring(archive.read("visio/masters/_rels/masters.xml.rels"))
+    }
+    masters = {}
+    for master in ET.fromstring(archive.read("visio/masters/masters.xml")):
+        rel = master.find(f"{VISIO}Rel")
+        if rel is not None:
+            part = ET.fromstring(archive.read(f"visio/masters/{targets[rel.get(f'{OFFICE_REL}id')]}"))
+            shapes = list(part.iter(f"{VISIO}Shape"))
+            masters[master.get("ID") or ""] = {**{x.get("ID") or "": x for x in shapes}, **({"": shapes[0]} if shapes else {})}
+    return masters
+
+
+class _VisioShape:
+    """A shape on a Visio page, whose cells fall back to the master it was made from. Lengths are in inches."""
+
+    def __init__(self, order: int, shape: ET.Element, parent: Optional["_VisioShape"], masters: Dict[str, Any]):
+        self.order, self.parent = order, parent
+        self.master = shape.get("Master") or (parent.master if parent else "")
+        self.master_shape = shape.get("MasterShape") or ""
+        self.sources = [shape]
+        if self.master and (self.master_shape or shape.get("Master")):
+            self.sources += [x for x in [masters.get(self.master, {}).get(self.master_shape)] if x is not None]
+        self.own_outline = shape.find(f"{VISIO}Section[@N='Geometry']") is not None
+
+    def length(self, name: str) -> Optional[float]:
+        for source in self.sources:
+            cell = source.find(f"{VISIO}Cell[@N='{name}']")
+            if cell is not None:
+                try:
+                    return float(cell.get("V") or "")
+                except ValueError:
+                    return None
+        return None
+
+    def box(self) -> Optional[Tuple[float, float, float, float]]:
+        """Left, top, width and height inside its group, in the importer's pixels; None when turned or on the page itself."""
+        names = ("PinX", "PinY", "Width", "Height", "LocPinX", "LocPinY")
+        values = [self.length(n) for n in names]
+        height = self.parent.length("Height") if self.parent else None
+        turned: Optional[_VisioShape] = self
+        while turned and not any(turned.length(n) for n in ("Angle", "FlipX", "FlipY")):
+            turned = turned.parent
+        if None in values or height is None or turned:
+            return None
+        x, y, w, h, lx, ly = values  # type: ignore[misc]
+        return tuple(round(v * VISIO_INCH, 2) for v in (x - lx, height - (y - ly) - h, w, h))  # type: ignore[operator,return-value]
+
+
+def _visio_shapes(page: ET.Element, masters: Dict[str, Any]) -> Dict[str, _VisioShape]:
+    found: Dict[str, _VisioShape] = {}
+
+    def walk(holder: ET.Element, parent: Optional[_VisioShape]) -> None:
+        for shape in holder.findall(f"{VISIO}Shapes/{VISIO}Shape"):
+            found[shape.get("ID") or ""] = item = _VisioShape(len(found), shape, parent, masters)
+            walk(shape, item)
+
+    walk(page, None)
+    return found
+
+
+def _visio_font(archive: zipfile.ZipFile) -> str:
+    """The theme's body font, which the importer writes as the made-up name "Themed"."""
+    for name in archive.namelist():
+        if re.fullmatch(r"visio/theme/theme\d*\.xml", name):
+            for font in ET.fromstring(archive.read(name)).iter("{http://schemas.openxmlformats.org/drawingml/2006/main}minorFont"):
+                face = next((latin.get("typeface") for latin in font if latin.tag.endswith("}latin")), None)
+                if face:
+                    return face
+    return "Calibri"
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\W+", "", text).casefold()  # the importer writes Visio's all-caps setting into the text
+
+
+def _repair_visio_page(
+    root: ET.Element, shapes: Dict[str, _VisioShape], theme_font: str, outlines: Dict[Tuple[str, str], Tuple[str, float]], behind: bool
+) -> Tuple[Dict[str, int], Dict[str, str]]:
+    """Undo what draw.io's Visio importer gets wrong on one page, using the shapes in the .vsdx.
+
+    Return how many of each fault it fixed, and the Visio shape id of each cell that came from this page."""
+    counts = dict.fromkeys(("fonts", "indents", "margins", "label positions", "repeated icons", "line colors", "loose ends", "empty text cells"), 0)
+    holders = _holders(root)
+    cells = {c.get("id") or "": c for c in root.iter("mxCell")}
+
+    # The importer adds the background page's shapes as a layer below. They have ids of their own, which can repeat these
+    layers = [cid for cid, cell in cells.items() if cell.get("parent") in cells and cells[cell.get("parent") or ""].get("parent") is None]
+    backdrop = set(_with_descendants(root, layers[:-1])) if behind and len(layers) > 1 else set()
+
+    def visio_id(cell: ET.Element) -> str:
+        if cell.get("id") in backdrop:
+            return ""
+        found = re.search(r"vsdxID=(\d+)", cell.get("style") or "")
+        return found[1] if found and found[1] in shapes else ""
+
+    def font(match: "re.Match[str]") -> str:
+        counts["fonts"] += 1
+        name = theme_font if match[1] == "Themed" else match[1]
+        near = "Carlito, 'PT Sans', " if name == "Calibri" else ""
+        return f"font-family:{name}, {near}{'' if name == 'Helvetica' else 'Helvetica, '}sans-serif"
+
+    def remove(cid: str, kind: str) -> None:
+        root.remove(holders[cid])
+        del cells[cid]
+        counts[kind] += 1
+
+    for cell in cells.values():
+        style, value = cell.get("style") or "", cell.get("value") or ""
+        text = _plain_text(value)
+        value = re.sub(r"font-family:\s*([\w ]+)(?=[;\"])", font, value) if text else ""
+        # HTML ignores a margin with no unit, and shows a tab as one space; a tab stop is half an inch
+        value, margins = re.subn(r"(margin-(?:left|right):[1-9][\d.]*)(?=;)", r"\1px", value)
+        counts["indents"] += margins + value.count("\t")
+        cell.set("value", value.replace("\t", '<span style="display:inline-block;width:50px"></span>'))
+        _, styles = _style_lookup(style)
+        if styles.get("shape", "").startswith("stencil") and not {"strokeColor", "strokeOpacity"} & set(styles):
+            cell.set("style", style.rstrip(";") + ";strokeColor=#000000;")
+            counts["line colors"] += 1
+        shape = shapes.get(visio_id(cell))
+        if cell.get("vertex") == "1" and styles.get("shape", "").startswith("stencil") and shape:
+            if text and "overflow" in styles:
+                # The importer's overflow setting cancels the margins, so text runs over the shape's edge
+                width, across = shape.length("Width") or 0, shape.length("TxtWidth")
+                left = (shape.length("TxtPinX") or 0) - (shape.length("TxtLocPinX") or 0) if across else 0
+                right = width - left - across if across else 0
+                # A box one line high held one line in Visio, so a wider stand-in font must not wrap it
+                sizes = [float(n) for n in re.findall(r"font-size:\s*([\d.]+)px", value)]
+                size, room = max(sizes, default=0), (across or width) * VISIO_INCH
+                one_line = (
+                    " | " not in text
+                    and (_cell_metrics(cell)["height"] or 0) < 2.2 * size
+                    and len(text) * size * 0.4 < room  # Calibri averages 0.4 of its size a letter
+                )
+                sides = [3 + max(0, round(inset * VISIO_INCH)) for inset in (left, right)]
+                cell.set("style", _set_style_keys(
+                    cell.get("style") or "",
+                    [("spacingLeft", str(sides[0])), ("spacingRight", str(sides[1]))]
+                    + ([("whiteSpace", "nowrap")] if one_line else []),
+                    ["overflow", "blockOverflow"],
+                ))  # fmt: skip
+                counts["margins"] += 1
+            outline, box, high = styles["shape"], shape.box(), shape.length("Height")
+            if shape.master_shape and not shape.own_outline and high:
+                # The importer draws a master's shape correctly once, then distorts every later use of it
+                ratio = (shape.length("Width") or 0) / high
+                first, first_ratio = outlines.setdefault((shape.master, shape.master_shape), (outline, ratio))
+                if first != outline and box and abs(ratio - first_ratio) <= 0.02 * first_ratio:
+                    cell.set("style", (cell.get("style") or "").replace(outline, first))
+                    geometry = cell.find("mxGeometry")
+                    assert geometry is not None
+                    for key, number in zip(("x", "y", "width", "height"), box):
+                        geometry.set(key, f"{number:g}")
+                    counts["repeated icons"] += 1
+        offset, side = cell.find("mxGeometry/mxPoint[@as='offset']"), styles.get("align")
+        if cell.get("edge") == "1" and text and offset is not None and side in ("left", "right") and visio_id(cell):
+            # The importer gives the middle of the text box, and draw.io reads it as the edge the text starts from
+            width = shapes[visio_id(cell)].length("TxtWidth")
+            if width is not None:
+                half = (width / 2 - 4 / 72) * VISIO_INCH
+                offset.set("x", f"{float(offset.get('x') or 0) + (half if side == 'right' else -half):.0f}")
+                counts["label positions"] += 1
+
+    # A loose arrow end arrives attached to an invisible cell of no size; make it a plain loose end
+    for cid, cell in list(cells.items()):
+        m = _cell_metrics(cell)
+        if cell.get("vertex") != "1" or cell.get("style") or cell.get("value") or m["width"] or m["height"]:
+            continue
+        ends = [(c, end) for c in cells.values() for end in ("source", "target") if c.get(end) == cid]
+        if not ends or any(c.get("parent") != cell.get("parent") for c, _ in ends):
+            continue
+        for arrow, end in ends:
+            del arrow.attrib[end]
+            geometry = _geometry_element(arrow, create=True)
+            assert geometry is not None
+            for old in geometry.findall(f"mxPoint[@as='{end}Point']"):
+                geometry.remove(old)
+            ET.SubElement(geometry, "mxPoint", {"x": _fmt_num(m["x"]), "y": _fmt_num(m["y"]), "as": f"{end}Point"})
+        remove(cid, "loose ends")
+
+    parents = {c.get("parent") for c in cells.values()}
+    for cid, cell in list(cells.items()):
+        if (cell.get("style") or "").startswith("text;") and not cell.get("value") and cid not in parents:
+            remove(cid, "empty text cells")
+
+    # The importer brings attached arrows to the front. Put each group's contents back in Visio's order, with the
+    # text cells the importer adds, which have no Visio shape of their own, still on top of their shape.
+    contents: Dict[Optional[str], List[str]] = {}
+    for cid, cell in cells.items():
+        contents.setdefault(cell.get("parent"), []).append(cid)
+    ordered: List[ET.Element] = []
+
+    def place(parent: Optional[str]) -> None:
+        own = visio_id(cells[parent]) if parent in cells else ""  # type: ignore[index]
+
+        def position(cid: str) -> int:
+            mine = visio_id(cells[cid])
+            return shapes[mine].order if mine and mine != own else len(shapes)
+
+        for cid in sorted(contents.get(parent, []), key=position):
+            ordered.append(holders[cid])
+            place(cid)
+
+    place(None)
+    if len(ordered) != len(root):
+        _die("the converted page has cells outside its layers; convert it with the draw.io app instead")
+    root[:] = ordered
+    return counts, {cid: visio_id(cell) for cid, cell in cells.items() if visio_id(cell)}
+
+
+def cmd_convert_visio(args: argparse.Namespace) -> int:
+    _guard_output_path(args.input, args.output, False, args.force)
+    if not zipfile.is_zipfile(args.input):
+        _die(f"not a .vsdx file: {args.input}")
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = os.path.join(tmp, "raw.drawio")
+        _run_app(["-x", "-f", "xml", "-u", args.input], raw)
+        tree = _read_xml(raw)
+    diagrams = _get_diagrams(tree.getroot())
+    page_models = _load_page_models(diagrams)
+    with zipfile.ZipFile(args.input) as archive:
+        sources, theme_font, masters = _visio_pages(archive), _visio_font(archive), _visio_masters(archive)
+    if len(sources) != len(diagrams):
+        _die(f"the .vsdx has {len(sources)} page(s) but draw.io converted {len(diagrams)}")
+    settings = dict(page_models[1][0].attrib)
+    outlines: Dict[Tuple[str, str], Tuple[str, float]] = {}
+    mismatches = 0
+    for n, (diagram, (source, behind)) in enumerate(zip(diagrams, sources), 1):
+        model = page_models[n][0]
+        for key, value in {**settings, "grid": "0", "background": "#ffffff"}.items():  # only page 1 arrives with settings
+            if key in ("grid", "background") or key not in model.attrib:
+                model.set(key, value)
+        root = _find_root(model)
+        counts, visio_ids = _repair_visio_page(root, _visio_shapes(source, masters), theme_font, outlines, behind)
+        print(f"page {n} {diagram.get('name')!r}: repaired " + (", ".join(f"{v} {k}" for k, v in counts.items() if v) or "nothing"))
+
+        # Checked against the Visio file itself, since a render of the .vsdx goes through the same importer
+        cells = {c.get("id") or "": c for c in root.iter("mxCell")}
+        got = collections.Counter(_squash(_plain_text(c.get("value") or "")) for c in cells.values())
+        texts = ["".join(t.itertext()).strip() for t in source.iter(f"{VISIO}Text")]
+        wanted = collections.Counter(_squash(t) for t in texts if _squash(t))
+        missing = wanted - got
+        arrows = {
+            (visio_ids.get(cid), end, visio_ids.get(c.get(end) or ""))
+            for cid, c in cells.items()
+            for end in ("source", "target")
+            if c.get(end) and cid in visio_ids
+        }
+        glued = {
+            (c.get("FromSheet"), {"BeginX": "source", "EndX": "target"}[c.get("FromCell") or ""], c.get("ToSheet"))
+            for c in source.iter(f"{VISIO}Connect")
+            if c.get("FromCell") in ("BeginX", "EndX")
+        }
+        drawn = {visio_ids[cid]: c.get("edge") == "1" for cid, c in cells.items() if cid in visio_ids}
+        blocks = sorted({str(g[0]) for g in glued if drawn.get(str(g[0])) is False})
+        glued = {g for g in glued if str(g[0]) not in blocks}
+        print(f"  matches Visio: {sum((wanted & got).values())} of {sum(wanted.values())} texts, {len(arrows & glued)} of {len(glued)} attached arrow ends")
+        for text in missing:
+            print(f"  MISMATCH: {missing[text]} too few of {_truncate(next(t for t in texts if _squash(t) == text), 100)!r}")
+        for found, other, problem in ((glued, arrows, "not attached as in Visio"), (arrows, glued, "attached, but not in Visio")):
+            for arrow, end, shape in sorted(found - other, key=str):
+                print(f"  MISMATCH: Visio arrow {arrow}, {end} at shape {shape}: {problem}")
+        if blocks:
+            print(f"  became plain shapes, which can't stay attached: Visio arrows {', '.join(blocks)}")
+        mismatches += sum(missing.values()) + len(arrows ^ glued)
+        for finding in _hidden_text(root.findall(".//mxCell")):
+            print(f"  {finding}")
+    _save_page_models(diagrams, page_models, "uncompressed")
+    _write_with_optional_backup(tree, args.output, False)
+    if mismatches:
+        print(f"wrote {args.output}, with {mismatches} mismatch(es) to fix by hand")
+        return 2
+    return 0
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    """Export pages as PNG images, one file per page, and print each path."""
+    if not os.path.exists(args.input):
+        _die(f"file not found: {args.input}")
+    os.makedirs(args.out_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(args.input))[0]
+    with tempfile.TemporaryDirectory() as tmp:
+        source = args.input
+        if source.lower().endswith((".vsdx", ".vsd")):
+            source = os.path.join(tmp, "converted.drawio")
+            _run_app(["-x", "-f", "xml", "-u", args.input], source)
+        diagrams = _get_diagrams(_read_xml(source).getroot())
+        for page_idx in args.page or range(1, len(diagrams) + 1):
+            _select_pages(diagrams, page_idx)
+            output = os.path.join(args.out_dir, f"{stem}-{page_idx}.png")
+            _run_app(
+                ["-x", "-f", "png", "--width", str(args.width), "--theme", args.theme, "-p", str(page_idx), source],
+                output,
+            )
+            print(output)
+    return 0
+
+
+def _edit_page(args: argparse.Namespace, change: Callable[[ET.Element], List[str]]) -> int:
+    """Run `change` on one page's <root>, write the file, and print the lines it returns."""
+    _guard_output_path(args.input, args.output, args.in_place, args.force)
+    tree = _read_xml(args.input)
+    diagrams = _get_diagrams(tree.getroot())
+    page_models = _load_page_models(diagrams)
+    _select_pages(diagrams, args.page)
+    lines = change(_find_root(page_models[args.page][0]))
+    _save_page_models(diagrams, page_models, "preserve")
+    backup_path = _write_with_optional_backup(tree, args.output, args.backup)
+    print("\n".join(lines))
+    if backup_path:
+        print(f"backup={backup_path}")
+    return 0
+
+
+def _holders(root: ET.Element) -> Dict[str, ET.Element]:
+    """Map each cell id to the element that sits in <root>: the mxCell, or the wrapper around it."""
+    return {
+        (cell.get("id") or ""): holder
+        for holder in root
+        for cell in ([holder] if holder.tag == "mxCell" else holder.findall("mxCell"))
+    }
+
+
+def _with_descendants(root: ET.Element, ids: Sequence[str]) -> List[str]:
+    parents = {c.get("id") or "": c.get("parent") for c in root.findall(".//mxCell")}
+    missing = [cid for cid in ids if cid not in parents]
+    if missing:
+        _die(f"missing cell id(s): {', '.join(missing)}")
+    found = list(dict.fromkeys(ids))
+    for cid in found:
+        found += [c for c, parent in parents.items() if parent == cid and c not in found]
+    return found
+
+
+def cmd_copy_cell(args: argparse.Namespace) -> int:
+    def change(root: ET.Element) -> List[str]:
+        holders = _holders(root)
+        ids = _with_descendants(root, [args.cell_id])
+        new_ids = {cid: args.new_id if cid == args.cell_id else f"{args.new_id}-{n}" for n, cid in enumerate(ids)}
+        taken = [cid for cid in new_ids.values() if cid in holders]
+        if taken:
+            _die(f"id(s) already in use: {', '.join(taken)}")
+        at = list(root).index(holders[ids[-1]]) + 1
+        for cid in reversed(ids):
+            holder = copy.deepcopy(holders[cid])
+            cell = holder if holder.tag == "mxCell" else holder.find("mxCell")
+            assert cell is not None
+            cell.set("id", new_ids[cid])
+            for key in ("parent", "source", "target"):
+                if cell.get(key) in new_ids:
+                    cell.set(key, new_ids[cell.get(key) or ""])
+            if cid == args.cell_id:
+                _move(cell, args.dx, args.dy)
+            root.insert(at, holder)
+        return [f"copied {old} to {new}" for old, new in new_ids.items()]
+
+    return _edit_page(args, change)
+
+
+def cmd_delete_cells(args: argparse.Namespace) -> int:
+    def change(root: ET.Element) -> List[str]:
+        cells = {c.get("id") or "": c for c in root.findall(".//mxCell")}
+        ids = _with_descendants(root, args.cell_id)
+        while True:  # an arrow can be attached to another arrow that goes
+            gone = set(ids)
+            arrows = [c for c, x in cells.items() if c not in gone and x.get("edge") == "1" and {x.get("source"), x.get("target")} & gone]
+            if not arrows:
+                break
+            ids = _with_descendants(root, [*ids, *arrows])
+        holders = _holders(root)
+        for cid in ids:
+            root.remove(holders[cid])
+        return [f"deleted {cid}: {_truncate(_plain_text(cells[cid].get('value') or ''), 80)}" for cid in ids]
+
+    return _edit_page(args, change)
+
+
+def _is_lane(cell: ET.Element) -> bool:
+    return "swimlane" in _style_lookup(cell.get("style") or "")[0]
+
+
+def _is_stale_end(cell: ET.Element, point: ET.Element) -> bool:
+    """draw.io keeps an arrow end's last loose position after it is attached to a shape, and ignores it."""
+    return (point.get("as") == "sourcePoint" and bool(cell.get("source"))) or (
+        point.get("as") == "targetPoint" and bool(cell.get("target"))
+    )
+
+
+def _move(cell: ET.Element, dx: float, dy: float, keep: Callable[[float, float], bool] = lambda x, y: True) -> bool:
+    """Move a shape, or an arrow's corners and loose ends, by an amount. `keep` picks which points move."""
+    geometry = cell.find("mxGeometry")
+    if geometry is None:
+        return False
+    # An arrow's own x and y place its label along the line, so only its points move
+    spots = [p for p in geometry.iter("mxPoint") if p.get("as") != "offset" and not _is_stale_end(cell, p)]
+    if cell.get("vertex") == "1" and geometry.get("relative") != "1":
+        spots = [geometry]
+    moved = False
+    for spot in spots:
+        x, y = float(spot.get("x") or 0), float(spot.get("y") or 0)
+        if keep(x, y):
+            spot.set("x", f"{x + dx:g}")
+            spot.set("y", f"{y + dy:g}")
+            moved = True
+    return moved
+
+
+def _contains(outer: Sequence[float], inner: Sequence[float]) -> bool:
+    """Whether one left, top, right, bottom box holds another."""
+    return outer[0] <= inner[0] and outer[1] <= inner[1] and inner[2] <= outer[2] and inner[3] <= outer[3]
+
+
+def cmd_make_room(args: argparse.Namespace) -> int:
+    Box = Tuple[float, float, float, float]
+
+    def change(root: ET.Element) -> List[str]:
+        across = args.right_of is not None
+        start = args.right_of if across else args.below
+        dx, dy = (args.by, 0.0) if across else (0.0, args.by)
+        axis = 0 if across else 1
+        cells = root.findall(".//mxCell")
+        children: Dict[Optional[str], List[ET.Element]] = {}
+        for cell in cells:
+            children.setdefault(cell.get("parent"), []).append(cell)
+        origin = _origin_finder(cells)
+        boxes: Dict[str, Box] = {}  # left, top, right, bottom on the page, before anything moves
+        for cell in cells:
+            m, (x, y) = _cell_metrics(cell), origin(cell.get("id"))
+            if cell.get("id") and cell.get("vertex") == "1" and not _is_relative(cell) and None not in m.values():
+                boxes[cell.get("id") or ""] = (x, y, x + m["width"], y + m["height"])  # type: ignore[operator]
+        starts = {cid: origin(cid) for cid in [c.get("id") for c in cells]}
+        if args.within and args.within not in boxes:
+            _die(f"--within: no shape with a position has id {args.within}")
+        area = boxes[args.within] if args.within else None
+        moved: List[str] = []
+        left_whole: List[str] = []
+
+        def past(x: float, y: float) -> bool:
+            inside = area is None or (area[0] <= x <= area[2] and area[1] <= y <= area[3])
+            return inside and (x, y)[axis] >= start
+
+        def shift(parent: Optional[str]) -> None:
+            ox, oy = starts.get(parent, (0.0, 0.0))
+            for cell in children.get(parent, []):
+                cid = cell.get("id") or ""
+                if cid != args.within and _move(cell, dx, dy, lambda x, y: past(ox + x, oy + y)):
+                    moved.append(cid)
+                    if cell.get("vertex") == "1":
+                        continue  # what is inside it comes along
+                if not cid or cid == parent:
+                    continue
+                bare, style = _style_lookup(cell.get("style") or "")
+                lanes = any(_is_lane(c) for c in children.get(cid, []))
+                opens = (style.get("container") == "1" or "swimlane" in bare) and ("childLayout" not in style or lanes)
+                if cell.get("vertex") == "1" and not opens and cid != args.within:
+                    # A plain group is usually one drawing, such as an icon, and draw.io places a table's rows itself
+                    b = boxes.get(cid)
+                    if children.get(cid) and b and b[axis] < start < b[axis + 2] and (area is None or past(*b[2:])):
+                        left_whole.append(cid)
+                    continue
+                shift(cid)
+
+        shift(None)
+        resized = []
+        for cid, box in boxes.items():
+            if cid in moved or not box[axis] < start <= box[axis + 2]:
+                continue
+            if area and args.by < 0 and cid != args.within and not _contains(area, box):
+                continue  # what is outside the named region keeps its size, because its contents stay put
+            if cid == args.within or any(m in boxes and _contains(box, boxes[m]) for m in moved):
+                resized.append(cid)
+        by_id = {c.get("id") or "": c for c in cells}
+        for cid in list(resized):  # the lanes of one pool keep the same length
+            for other in children.get(by_id[cid].get("parent"), []):
+                name = other.get("id") or ""
+                same = name in boxes and all(boxes[name][k] == boxes[cid][k] for k in (axis, axis + 2))
+                if same and name not in resized and _is_lane(other) and _is_lane(by_id[cid]):
+                    resized.append(name)
+        lines = []
+        for cid in resized:
+            length = boxes[cid][axis + 2] - boxes[cid][axis] + args.by
+            if length <= 0:
+                _die(f"--by {args.by:g} is more than the size of {cid}; nothing was written")
+            geometry = by_id[cid].find("mxGeometry")
+            assert geometry is not None
+            geometry.set("width" if across else "height", f"{length:g}")
+            lines.append(f"resized {cid} {_truncate(_plain_text(by_id[cid].get('value') or ''), 60)}".rstrip())
+        if left_whole:
+            lines.append(f"left whole, though the line crosses them: {', '.join(left_whole)}")
+        return [f"moved {len(moved)} cell(s): {', '.join(m or '(no id)' for m in moved)}", *lines]
+
+    if (args.right_of is None) == (args.below is None):
+        _die("give one of --right-of or --below")
+    return _edit_page(args, change)
+
+
+def cmd_copy_page(args: argparse.Namespace) -> int:
+    _guard_output_path(args.input, args.output, args.in_place, args.force)
+    tree = _read_xml(args.input)
+    root = tree.getroot()
+    diagrams = _get_diagrams(root)
+    ((_, source),) = _select_pages(diagrams, args.page)
+    page = copy.deepcopy(source)
+    page.set("id", uuid.uuid4().hex[:20])
+    page.set("name", args.name)
+    if source.get("id") and (len(source) or (source.text or "").strip()):  # a link from the page to itself should stay on the copy
+        model_xml, storage = _extract_model_xml(page)
+        links = re.compile(r"data:page/id," + re.escape(source.get("id") or "") + r"(?![\w-])")
+        _set_diagram_model_xml(page, links.sub(f"data:page/id,{page.get('id')}", model_xml), storage)
+    root.insert(list(root).index(source) + 1, page)
+    if root.get("pages"):
+        root.set("pages", str(len(diagrams) + 1))
+    _write_with_optional_backup(tree, args.output, args.backup)
+    print(f"copied page {args.page} to page {args.page + 1}, {args.name!r}; its cells keep their ids, so edit with --page")
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    """List what differs between two versions of a file, cell by cell, ignoring storage format and XML layout."""
+    versions = []
+    for path in (args.before, args.after):
+        diagrams = _get_diagrams(_read_xml(path).getroot())
+        models = _load_page_models(diagrams)
+        pages: Dict[Tuple[str, int], Tuple[int, ET.Element, ET.Element]] = {}
+        for i, diagram in enumerate(diagrams, 1):
+            page_id = diagram.get("id") or diagram.get("name") or str(i)
+            copy_number = sum(1 for known, _ in pages if known == page_id)
+            if copy_number:
+                print(f"note: {path} has more than one page with id {page_id!r}")
+            pages[(page_id, copy_number)] = (i, diagram, models[i][0])
+        versions.append(pages)
+    before, after = versions
+    if args.page:
+        # Two pages against each other, such as a copied page and its original
+        picked = [next((p for p in pages.values() if p[0] == n), None) for pages, n in zip(versions, args.page)]
+        if None in picked:
+            _die("no such page")
+        before, after = {("page", 0): picked[0]}, {("page", 0): picked[1]}  # type: ignore[dict-item]
+
+    def facts(cell: ET.Element) -> Dict[str, str]:
+        out = {k: v for k, v in cell.attrib.items() if k != "style"}
+        bare, style = _style_lookup(cell.get("style") or "")
+        out.update({f"style {k}": v for k, v in style.items()})
+        out["style names"] = ";".join(bare)
+        for geometry in cell.findall("mxGeometry"):
+            out.update({k: v for k, v in geometry.attrib.items() if k != "as"})
+            for bounds in geometry.findall("mxRectangle"):
+                out[bounds.get("as") or "bounds"] = str({k: v for k, v in bounds.attrib.items() if k != "as"})
+            for holder in (geometry, *geometry.findall("Array")):
+                for n, point in enumerate(holder.findall("mxPoint")):
+                    if _is_stale_end(cell, point):
+                        continue
+                    out[point.get("as") or f"corner {n + 1}"] = f"{point.get('x') or 0},{point.get('y') or 0}"
+        return out
+
+    def by_name(model: ET.Element) -> Dict[str, ET.Element]:
+        """Cells by id. One with no id, or an id already used, goes by its position among those."""
+        named: Dict[str, ET.Element] = {}
+        for cell in model.iter("mxCell"):
+            name, n = cell.get("id") or "(no id)", 1
+            while (key := name if n == 1 else f"{name} #{n}") in named:
+                n += 1
+            named[key] = cell
+        return named
+
+    changes = 0
+    shared = [k for k in before if k in after]
+    if not args.page and sorted(shared, key=lambda k: after[k][0]) != shared:
+        print("pages are in a different order")
+        changes += 1
+    for key in [*before, *(k for k in after if k not in before)]:
+        if key not in before or key not in after:
+            idx, diagram, _ = before[key] if key in before else after[key]
+            print(f"page {idx} {diagram.get('name')!r}: {'removed' if key in before else 'added'}")
+            changes += 1
+            continue
+        (_, old_page, old_model), (idx, new_page, new_model) = before[key], after[key]
+        lines: List[str] = []
+        shifts: Dict[str, List[str]] = {}
+        # dx and dy are only where the window was scrolled to
+        old_set, new_set = (
+            {"name": d.get("name"), **{k: v for k, v in m.attrib.items() if k not in ("dx", "dy")}}
+            for d, m in ((old_page, old_model), (new_page, new_model))
+        )
+        lines += [f"page {k}: {old_set.get(k)!r} -> {new_set.get(k)!r}" for k in {**old_set, **new_set} if old_set.get(k) != new_set.get(k)]
+        old_cells, new_cells = by_name(old_model), by_name(new_model)
+        properties = [
+            {id(cell): {f"property {k}": v for k, v in wrapper.attrib.items() if k not in ("id", "label")} for wrapper, cell in _wrapped_cells(m)}
+            for m in (old_model, new_model)
+        ]
+        for cid in [*old_cells, *(c for c in new_cells if c not in old_cells)]:
+            if cid not in old_cells or cid not in new_cells:
+                cell = old_cells[cid] if cid in old_cells else new_cells[cid]
+                text = _truncate(_plain_text(cell.get("value") or ""), 80)
+                lines.append(f"{cid} {'removed' if cid in old_cells else 'added'}: {text}")
+                continue
+            old, new = (
+                {**facts(c), **extra.get(id(c), {})}
+                for c, extra in ((old_cells[cid], properties[0]), (new_cells[cid], properties[1]))
+            )
+            changed = [k for k in {**old, **new} if old.get(k) != new.get(k)]
+            if changed and set(changed) <= {"x", "y"} and not _is_relative(new_cells[cid]):
+                by = [float(new.get(k) or 0) - float(old.get(k) or 0) for k in ("x", "y")]
+                shifts.setdefault(f"moved by {by[0]:+g},{by[1]:+g}", []).append(cid)
+            elif changed:
+                notes = [f"{k}: {old.get(k)!r} -> {new.get(k)!r}" for k in changed if k != "value"]
+                if "value" in changed:
+                    texts = [_plain_text(v.get("value") or "") for v in (old, new)]
+                    notes.append("text formatting" if texts[0] == texts[1] else f"text: {texts[0]!r} -> {texts[1]!r}")
+                lines.append(f"{cid} " + "; ".join(notes))
+        lines += [f"{len(ids)} cell(s) {by}: {', '.join(ids)}" for by, ids in shifts.items()]
+        orders = [[cid for cid in one if cid in other] for one, other in ((old_cells, new_cells), (new_cells, old_cells))]
+        if orders[0] != orders[1]:
+            kept = {i for a, _, n in difflib.SequenceMatcher(None, *orders, autojunk=False).get_matching_blocks() for i in range(a, a + n)}
+            restacked = [cid for i, cid in enumerate(orders[0]) if i not in kept]
+            lines.append(f"{len(restacked)} cell(s) changed place in the stacking order: {', '.join(restacked)}")
+        for line in lines:
+            print(f"page {idx} {line}")
+        changes += len(lines)
+    print(f"{changes} difference(s)")
+    return 0
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     tree = _read_xml(args.input)
     root = tree.getroot()
@@ -1374,12 +1931,14 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
     findings: List[str] = []
     style_findings: List[str] = []
+    page_ids = [d.get("id") for d in diagrams if d.get("id")]
+    findings += [f"duplicate page id '{i}'" for i in dict.fromkeys(page_ids) if page_ids.count(i) > 1]
 
     for idx, diagram in enumerate(diagrams, start=1):
         model_xml, _storage = _extract_model_xml(diagram)
         model = _parse_model(model_xml)
         graph_root = _find_root(model)
-        cells = graph_root.findall("mxCell")
+        cells = graph_root.findall(".//mxCell")
 
         ids: Dict[str, ET.Element] = {}
         for cell in cells:
@@ -1393,6 +1952,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 ids[cid] = cell
 
         for cell in cells:
+            parent = cell.get("parent")
+            if parent and (parent not in ids or parent == cell.get("id")):
+                findings.append(f"page {idx}: cell {cell.get('id')} has missing parent '{parent}'")
             if cell.get("edge") == "1":
                 cid = cell.get("id") or "<missing-id>"
                 src = cell.get("source")
@@ -1404,6 +1966,20 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
             if args.style:
                 style_findings.extend(_style_lint_findings(idx, cell))
+
+        if args.style:
+            if model.get("grid", "1") != "0":
+                style_findings.append(f"page {idx}: grid is on; a dark draw.io theme draws it over the page (grid=\"0\")")
+            style_findings.extend(_overlap_findings(idx, cells))
+            places: Dict[Tuple[Optional[str], ...], str] = {}
+            for cell in cells:
+                m = _cell_metrics(cell)
+                if cell.get("vertex") == "1" and not _is_relative(cell) and m["width"] and m["height"]:
+                    spot = (cell.get("parent"), cell.get("value"), cell.get("style"), *(str(m[k]) for k in ("x", "y", "width", "height")))
+                    if spot in places:
+                        style_findings.append(f"page {idx}: {cell.get('id')} is an exact copy on top of {places[spot]}")
+                    places.setdefault(spot, cell.get("id") or "")
+            style_findings += [f"page {idx}: {finding}" for finding in _hidden_text(cells)]
 
     if findings:
         print("invalid")
@@ -1424,126 +2000,6 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _transform_theme_color(key: str, value: str, theme: str) -> str:
-    raw = value.strip()
-    low = raw.lower()
-    if low in {"none", "transparent", "default", "inherit"}:
-        return value
-
-    rgb = _parse_hex_color(raw)
-    if rgb is None:
-        return value
-
-    lum = _luminance(rgb)
-    neutral = _is_neutral(rgb)
-
-    if theme == "light":
-        if key == "fillColor" and neutral and lum < 0.45:
-            return "#ffffff"
-        if key in {"strokeColor", "fontColor"} and lum > 0.75:
-            return "#000000"
-        if key == "labelBackgroundColor" and neutral:
-            return "none"
-        return value
-
-    if key == "fillColor" and neutral and lum > 0.55:
-        return "#05070A"
-    if key in {"strokeColor", "fontColor"} and lum < 0.35:
-        return "#ffffff"
-    if key == "labelBackgroundColor" and neutral:
-        return "none"
-    return value
-
-
-def _theme_fg(theme: str) -> str:
-    return "#000000" if theme == "light" else "#ffffff"
-
-
-def _theme_bg(theme: str) -> str:
-    return "#ffffff" if theme == "light" else "#05070A"
-
-
-def cmd_apply_theme(args: argparse.Namespace) -> int:
-    _guard_output_path(args.input, args.output, args.in_place, args.force)
-    tree = _read_xml(args.input)
-    root = tree.getroot()
-    diagrams = _get_diagrams(root)
-    page_models = _load_page_models(diagrams)
-
-    updates = 0
-    touched_cells = 0
-
-    for page_idx, diagram in _select_pages(diagrams, args.page):
-        model, _storage = page_models[page_idx]
-        model_bg = model.get("background")
-        target_bg = _theme_bg(args.theme)
-        if model_bg != target_bg:
-            model.set("background", target_bg)
-            updates += 1
-
-        for cell in model.findall(".//mxCell"):
-            style = cell.get("style")
-            if not style:
-                continue
-
-            bare, style_map = _style_lookup(style)
-            set_pairs: List[Tuple[str, str]] = []
-
-            for key, val in style_map.items():
-                new_val = _transform_theme_color(key, val, args.theme)
-                if new_val != val:
-                    set_pairs.append((key, new_val))
-
-            if cell.get("edge") == "1":
-                if "strokeColor" not in style_map:
-                    set_pairs.append(("strokeColor", _theme_fg(args.theme)))
-                if "endArrow" in style_map and "endFill" not in style_map:
-                    set_pairs.append(("endFill", "1"))
-
-            if "edgeLabel" in bare:
-                set_pairs.append(("labelBackgroundColor", "none"))
-                set_pairs.append(("fillColor", "none"))
-                set_pairs.append(("strokeColor", "none"))
-                if "fontColor" not in style_map:
-                    set_pairs.append(("fontColor", _theme_fg(args.theme)))
-
-            fill_after = dict(style_map)
-            for k, v in set_pairs:
-                fill_after[k] = v
-            if "fontColor" not in style_map and "fillColor" in fill_after:
-                normalized = _normalize_hex(fill_after["fillColor"]) or fill_after["fillColor"].strip().lower()
-                if normalized == _theme_bg(args.theme).lower():
-                    set_pairs.append(("fontColor", _theme_fg(args.theme)))
-
-            if not set_pairs:
-                continue
-
-            before = style
-            cell.set("style", _set_style_keys(style, set_pairs, []))
-            if cell.get("style") != before:
-                touched_cells += 1
-
-    _save_page_models(diagrams, page_models, args.storage)
-
-    if args.dry_run:
-        print(
-            f"dry-run: applied theme={args.theme} to page scope "
-            f"{'all' if args.page is None else args.page}; would modify {touched_cells} cell(s)"
-        )
-        return 0
-
-    backup_path = _write_with_optional_backup(tree, args.output, args.backup)
-    msg = (
-        f"applied theme={args.theme} to page scope {'all' if args.page is None else args.page}; "
-        f"modified {touched_cells} cell(s), updated {updates} page background attribute(s), "
-        f"wrote {len(diagrams)} page(s) to {args.output}"
-    )
-    if backup_path:
-        msg += f"; backup={backup_path}"
-    print(msg)
-    return 0
-
-
 def cmd_normalize_light(args: argparse.Namespace) -> int:
     _guard_output_path(args.input, args.output, args.in_place, args.force)
     tree = _read_xml(args.input)
@@ -1559,6 +2015,7 @@ def cmd_normalize_light(args: argparse.Namespace) -> int:
         if model.get("background") != "#ffffff":
             model.set("background", "#ffffff")
             updated_pages += 1
+        model.set("grid", "0")
 
         for cell in model.findall(".//mxCell"):
             cell_changed = False
@@ -1575,6 +2032,8 @@ def cmd_normalize_light(args: argparse.Namespace) -> int:
                 if style_map.get("imageBackground", "").strip().lower() == "default":
                     set_pairs.append(("imageBackground", "none"))
 
+                if cell.get("edge") == "1" and _plain_text(cell.get("value") or "") and "labelBackgroundColor" not in style_map:
+                    set_pairs.append(("labelBackgroundColor", "none"))
                 if "edgeLabel" in bare:
                     set_pairs.append(("labelBackgroundColor", "none"))
                     set_pairs.append(("fillColor", "none"))
@@ -1632,6 +2091,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_summary.add_argument("--json", action="store_true", help="Output JSON")
     p_summary.set_defaults(func=cmd_summary)
 
+    p_outline = sub.add_parser("outline", help="Print pages as text: shapes by container, then connectors and labels")
+    p_outline.add_argument("input", help="Input .drawio/.xml file")
+    p_outline.add_argument("--page", type=int, help="Optional 1-based page index")
+    p_outline.set_defaults(func=cmd_outline)
+
+    p_icons = sub.add_parser("icons", help="Find built-in icons, such as Azure's, by words in their path")
+    p_icons.add_argument("word", nargs="+", help="Such as: azure2 vault")
+    p_icons.set_defaults(func=cmd_icons)
+
+    p_diff = sub.add_parser("diff", help="List what changed between two versions of a file, cell by cell")
+    p_diff.add_argument("before")
+    p_diff.add_argument("after")
+    p_diff.add_argument(
+        "--page", type=int, nargs=2, metavar=("BEFORE", "AFTER"), help="Compare these two pages, such as a page and its copy"
+    )
+    p_diff.set_defaults(func=cmd_diff)
+
+    def add_edit(name: str, func: Callable[[argparse.Namespace], int], about: str) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=about)
+        p.add_argument("input", help="Input .drawio/.xml file")
+        p.add_argument("output", help="Output .drawio/.xml file")
+        p.add_argument("--page", type=int, required=True, help="1-based page index")
+        p.add_argument("--in-place", action="store_true", help="Allow output to be the input")
+        p.add_argument("--backup", action="store_true", help="Keep a timestamped copy of the output first")
+        p.add_argument("--force", action="store_true", help="Allow replacing an existing output file")
+        p.set_defaults(func=func)
+        return p
+
+    p_copy = add_edit("copy-cell", cmd_copy_cell, "Copy a shape or arrow, with what is inside it, to a new id")
+    p_copy.add_argument("--cell-id", required=True)
+    p_copy.add_argument("--new-id", required=True)
+    p_copy.add_argument("--dx", type=float, default=0)
+    p_copy.add_argument("--dy", type=float, default=0)
+
+    p_delete = add_edit("delete-cells", cmd_delete_cells, "Delete shapes, what is inside them, and arrows attached to them")
+    p_delete.add_argument("--cell-id", action="append", required=True, help="Cell id (repeatable)")
+
+    p_room = add_edit("make-room", cmd_make_room, "Shift everything past a line, arrow corners included, and stretch its containers")
+    p_room.add_argument("--right-of", type=float, help="Move everything starting at or right of this x")
+    p_room.add_argument("--below", type=float, help="Move everything starting at or below this y")
+    p_room.add_argument("--within", metavar="CELL_ID", help="Move only what is inside this region's box, and resize the region")
+    p_room.add_argument("--by", type=float, required=True, help="Pixels; negative closes a gap")
+
+    p_copy_page = add_edit("copy-page", cmd_copy_page, "Copy a page and put the copy right after it")
+    p_copy_page.add_argument("--name", required=True)
+
+    p_visio = sub.add_parser(
+        "convert-visio", help="Convert a .vsdx, repair what draw.io's importer gets wrong, and check it against the .vsdx"
+    )
+    p_visio.add_argument("input", help="Input .vsdx file")
+    p_visio.add_argument("output", help="Output .drawio file")
+    p_visio.add_argument("--force", action="store_true", help="Allow replacing an existing output file")
+    p_visio.set_defaults(func=cmd_convert_visio)
+
+    p_render = sub.add_parser("render", help="Export pages of a .drawio file as PNG images; a .vsdx shows as draw.io's importer reads it, not as Visio does")
+    p_render.add_argument("input", help="Input .drawio/.xml/.vsdx file")
+    p_render.add_argument("out_dir", help="Folder for the images, named <file>-<page>.png")
+    p_render.add_argument("--page", type=int, action="append", help="1-based page index (repeatable; default all)")
+    p_render.add_argument("--width", type=int, default=2000, help="Image width in pixels (default 2000)")
+    p_render.add_argument("--theme", choices=["light", "dark"], default="light")
+    p_render.set_defaults(func=cmd_render)
+
     p_list = sub.add_parser("list-cells", help="List cells with optional filters")
     p_list.add_argument("input", help="Input .drawio/.xml file")
     p_list.add_argument("--page", type=int, help="Optional 1-based page index filter")
@@ -1651,18 +2172,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--limit", type=int, help="Limit output rows")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
     p_list.set_defaults(func=cmd_list_cells)
-
-    p_measure = sub.add_parser("measure", help="Show geometry metrics for selected cell ids")
-    p_measure.add_argument("input", help="Input .drawio/.xml file")
-    p_measure.add_argument("--page", type=int, help="Optional 1-based page index filter")
-    p_measure.add_argument(
-        "--cell-id",
-        action="append",
-        required=True,
-        help="mxCell id to measure (repeatable)",
-    )
-    p_measure.add_argument("--json", action="store_true", help="Output JSON")
-    p_measure.set_defaults(func=cmd_measure)
 
     p_validate = sub.add_parser("validate", help="Validate page decodability, references, and style/theme risks")
     p_validate.add_argument("input", help="Input .drawio/.xml file")
@@ -1704,56 +2213,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_convert.set_defaults(func=cmd_convert_storage)
 
-    p_set = sub.add_parser("set-cell", help="Edit one cell by id (value and/or style keys)")
-    p_set.add_argument("input", help="Input .drawio/.xml file")
-    p_set.add_argument("output", help="Output file")
-    p_set.add_argument(
-        "--in-place",
-        action="store_true",
-        help="Allow writing to the same path as input",
-    )
-    p_set.add_argument(
-        "--force",
-        action="store_true",
-        help="Allow overwriting an existing output file",
-    )
-    p_set.add_argument(
-        "--backup",
-        action="store_true",
-        help="Create a timestamped backup of the output path before writing",
-    )
-    p_set.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Compute and report changes without writing output",
-    )
-    p_set.add_argument("--cell-id", required=True, help="mxCell id to edit")
-    p_set.add_argument("--page", type=int, help="Optional 1-based page index filter")
-    p_set.add_argument("--set-value", help="Replace cell @value")
-    p_set.add_argument("--append-value", help="Append text to cell @value")
-    p_set.add_argument(
-        "--set-style",
-        action="append",
-        help="Style key=value to set or update (repeatable)",
-    )
-    p_set.add_argument(
-        "--remove-style",
-        action="append",
-        help="Style key to remove (repeatable)",
-    )
-    p_set.add_argument(
-        "--set-geom",
-        action="append",
-        help="Geometry key=value to set for x, y, width, or height (repeatable)",
-    )
-    p_set.add_argument(
-        "--storage",
-        choices=["preserve", "compressed", "uncompressed"],
-        default="preserve",
-        help="Output page storage mode",
-    )
-    p_set.set_defaults(func=cmd_set_cell)
-
     p_set_multi = sub.add_parser("set-cells", help="Batch edit multiple cells by id")
     p_set_multi.add_argument("input", help="Input .drawio/.xml file")
     p_set_multi.add_argument("output", help="Output file")
@@ -1784,6 +2243,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="mxCell id to edit (repeatable)",
     )
     p_set_multi.add_argument("--page", type=int, help="Optional 1-based page index filter")
+    p_set_multi.add_argument(
+        "--replace-text", nargs=2, action="append", metavar=("OLD", "NEW"), help="Replace part of @value, keeping its HTML formatting"
+    )
+    p_set_multi.add_argument(
+        "--label-offset", nargs=2, type=float, metavar=("X", "Y"), help="Move an arrow's label off its line, in pixels"
+    )
+    p_set_multi.add_argument("--source", help="Attach an arrow's start to this cell id")
+    p_set_multi.add_argument("--target", help="Attach an arrow's end to this cell id")
     p_set_multi.add_argument("--set-value", help="Replace cell @value")
     p_set_multi.add_argument("--append-value", help="Append text to cell @value")
     p_set_multi.add_argument(
@@ -1808,154 +2275,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output page storage mode",
     )
     p_set_multi.set_defaults(func=cmd_set_cells)
-
-    p_align = sub.add_parser("align", help="Align absolute-position cells to a reference cell or parent")
-    p_align.add_argument("input", help="Input .drawio/.xml file")
-    p_align.add_argument("output", help="Output file")
-    p_align.add_argument(
-        "--in-place",
-        action="store_true",
-        help="Allow writing to the same path as input",
-    )
-    p_align.add_argument(
-        "--force",
-        action="store_true",
-        help="Allow overwriting an existing output file",
-    )
-    p_align.add_argument(
-        "--backup",
-        action="store_true",
-        help="Create a timestamped backup of the output path before writing",
-    )
-    p_align.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Compute and report changes without writing output",
-    )
-    p_align.add_argument("--page", type=int, help="Optional 1-based page index filter")
-    p_align.add_argument(
-        "--cell-id",
-        action="append",
-        required=True,
-        help="mxCell id to align (repeatable)",
-    )
-    p_align.add_argument(
-        "--axis",
-        choices=["left", "center-x", "right", "top", "center-y", "bottom"],
-        required=True,
-        help="Axis or edge to align",
-    )
-    target_group = p_align.add_mutually_exclusive_group(required=True)
-    target_group.add_argument("--to-cell", help="Reference cell id")
-    target_group.add_argument(
-        "--to-parent",
-        action="store_true",
-        help="Use each selected cell's parent as its alignment reference",
-    )
-    p_align.add_argument(
-        "--offset",
-        type=float,
-        default=0.0,
-        help="Optional offset to apply after alignment along the affected axis",
-    )
-    p_align.add_argument(
-        "--storage",
-        choices=["preserve", "compressed", "uncompressed"],
-        default="preserve",
-        help="Output page storage mode",
-    )
-    p_align.set_defaults(func=cmd_align)
-
-    p_distribute = sub.add_parser(
-        "distribute",
-        help="Distribute absolute-position cells evenly between the outermost cells",
-    )
-    p_distribute.add_argument("input", help="Input .drawio/.xml file")
-    p_distribute.add_argument("output", help="Output file")
-    p_distribute.add_argument(
-        "--in-place",
-        action="store_true",
-        help="Allow writing to the same path as input",
-    )
-    p_distribute.add_argument(
-        "--force",
-        action="store_true",
-        help="Allow overwriting an existing output file",
-    )
-    p_distribute.add_argument(
-        "--backup",
-        action="store_true",
-        help="Create a timestamped backup of the output path before writing",
-    )
-    p_distribute.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Compute and report changes without writing output",
-    )
-    p_distribute.add_argument("--page", type=int, help="Optional 1-based page index filter")
-    p_distribute.add_argument(
-        "--cell-id",
-        action="append",
-        required=True,
-        help="mxCell id to distribute (repeatable)",
-    )
-    p_distribute.add_argument(
-        "--axis",
-        choices=["horizontal", "vertical"],
-        required=True,
-        help="Axis to distribute along",
-    )
-    p_distribute.add_argument(
-        "--mode",
-        choices=["gap", "center"],
-        default="gap",
-        help="Distribution strategy: equal gaps or equal center spacing",
-    )
-    p_distribute.add_argument(
-        "--storage",
-        choices=["preserve", "compressed", "uncompressed"],
-        default="preserve",
-        help="Output page storage mode",
-    )
-    p_distribute.set_defaults(func=cmd_distribute)
-
-    p_theme = sub.add_parser("apply-theme", help="Apply a light/dark neutral style transform")
-    p_theme.add_argument("input", help="Input .drawio/.xml file")
-    p_theme.add_argument("output", help="Output file")
-    p_theme.add_argument(
-        "--theme",
-        choices=["light", "dark"],
-        required=True,
-        help="Theme to apply",
-    )
-    p_theme.add_argument("--page", type=int, help="Optional 1-based page index filter")
-    p_theme.add_argument(
-        "--in-place",
-        action="store_true",
-        help="Allow writing to the same path as input",
-    )
-    p_theme.add_argument(
-        "--force",
-        action="store_true",
-        help="Allow overwriting an existing output file",
-    )
-    p_theme.add_argument(
-        "--backup",
-        action="store_true",
-        help="Create a timestamped backup of the output path before writing",
-    )
-    p_theme.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Compute and report changes without writing output",
-    )
-    p_theme.add_argument(
-        "--storage",
-        choices=["preserve", "compressed", "uncompressed"],
-        default="preserve",
-        help="Output page storage mode",
-    )
-    p_theme.set_defaults(func=cmd_apply_theme)
 
     p_normalize = sub.add_parser(
         "normalize-light",
@@ -2000,7 +2319,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if getattr(args, "fail_on_style", False) and not getattr(args, "style", False):
         _die("--fail-on-style requires --style")
-    return args.func(args)
+    try:
+        return args.func(args)
+    except BrokenPipeError:  # the reader, such as head, stopped early
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
 
 
 if __name__ == "__main__":
