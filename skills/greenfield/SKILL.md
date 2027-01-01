@@ -27,6 +27,6 @@ This rule covers only what you build. Replies to the user, commit messages, pull
 
 ## Scope
 
-This mode lasts for the current conversation and covers the work the user pointed at, with unrelated files left alone. It ends when the user says they are moving to other work, or asks for compatibility. Testing and quality standards apply as usual.
+This mode lasts for the current conversation and covers the work the user pointed at, with unrelated files left alone. It ends when the user says they are moving to other work, or that the work must stay compatible. Asking for one shim or migration does not end it. Testing and quality standards apply as usual.
 
 When you make a significant structural choice, give the reason in a sentence so the user can steer.
