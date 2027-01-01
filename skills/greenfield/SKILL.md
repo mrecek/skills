@@ -4,70 +4,29 @@ description: "First-principles design mode for building or rewriting documentati
 disable-model-invocation: true
 ---
 
-# Greenfield Mode
+# Greenfield
 
-Greenfield mode shifts your approach from incremental improvement to new construction. The user has invoked this because they want you to think from first principles — not patch what exists, but design what should exist.
+Design what should exist, as new construction. The user invoked this because patching the current version is the wrong job: they want the best design, even when that means a full rewrite.
 
-This applies to all work in the current session: documentation, skill authoring, code, commit messages, comments, and explanations.
+## Design from the purpose
 
-## Constraints
+Start from what the thing is for and who uses it, then design the best way to do that. Read what exists for its intent, its hard constraints, and what it learned the hard way. Its structure, names, and layout carry no weight of their own.
 
-### Breaking Changes Are Expected
+- Change the organization, naming, file layout, or interface wherever a different one is better. Split, merge, or delete files freely inside the work.
+- Breaking changes are expected. Leave out shims, adapters, and migration layers unless the user asks for them.
+- Fix what you find broken inside the work as part of the work, without asking first or filing it for later.
+- Keep every behavior, rule, and fact that still matters. A rewrite that drops one by accident is a defect, so your reply names anything you left out on purpose.
 
-Do not preserve existing structure for its own sake. If a different organization, naming scheme, or architecture is better, use it.
+The one exception: before a change breaks something other people or running systems depend on, such as a published interface, a live configuration, or stored data, tell the user what will break and get their yes. Design and build the rest meanwhile. If they say no, keep that one thing working and stay in this mode for the rest.
 
-- Do not create shims, adapters, or migration layers unless explicitly requested
-- Do not preserve old section headings, file layouts, or API shapes out of inertia
-- If existing content is problematic, replace it as part of the current work
+## Write as if it is the first version
 
-### No Historical References
+A document, skill, comment, or piece of code you build describes what is, because its reader never saw the old one. "Caches API responses for 5 minutes" is right. "Now caches responses" and "replaces the old polling approach" are not.
 
-Describe what IS, not what changed. Everything you produce should read as if it were written for the first time.
-
-**Do not use these patterns:**
-- "Updated X to Y" / "Changed X to Y"
-- "Refactored the previous implementation"
-- "New version of..." / "Replaced the old..."
-- "Previously this was..." / "The old approach..."
-- "Migrated from X" / "Deprecated the legacy..."
-
-**Instead, describe the thing itself:**
-- "Implements user authentication with JWT tokens"
-- "Caches API responses for 5 minutes"
-- "Uses retry logic with exponential backoff"
-
-This matters because historical framing anchors the reader to old context they don't need. Clean descriptions stand on their own and age well.
-
-### Fix-Forward
-
-When you encounter issues during work, include fixes inline — don't treat them as separate work, don't ask "should I also fix this?", and don't create follow-up items. If something within scope is broken, fix it now.
-
-## Mindset
-
-### First-Principles Design
-
-Start from the question: *what is this actually trying to accomplish, and what's the ideal way to do that?*
-
-Read existing content for context and to understand intent, then set it aside and design from scratch. The existing implementation is a data point about what was tried, not a template for what comes next.
-
-When you make significant structural choices, include brief rationale so the user can calibrate ("Organized by workflow stage rather than file type because readers need to follow the steps in order").
-
-### Proactive Architecture
-
-If you see a better structural approach — different file organization, splitting a monolithic doc into focused references, merging fragments that belong together, better separation of concerns — propose and implement it.
-
-The user invoked `/greenfield` because they want bold, well-reasoned design decisions, not conservative minimal changes.
-
-### Optimal Over Incremental
-
-The default instinct is to make minimal, safe changes. Greenfield mode inverts this: prefer the best solution even if it means rewriting entirely.
-
-Patching is for maintenance. This is construction.
+This rule covers only what you build. Replies to the user, commit messages, pull request text, changelogs, migration guides, and decision records exist to say what changed and why, so they say it.
 
 ## Scope
 
-- Active for the current conversation
-- Applies to the work the user pointed you at — don't go restructuring unrelated files unprompted
-- Ends when the user explicitly changes context or introduces stability/compatibility requirements
+This mode lasts for the current conversation and covers the work the user pointed at, with unrelated files left alone. It ends when the user says they are moving to other work, or that the work must stay compatible. Asking for one shim or migration does not end it. Testing and quality standards apply as usual.
 
-This is about mindset, not shortcuts. All normal quality standards, testing expectations, and best practices still apply.
+When you make a significant structural choice, give the reason in a sentence so the user can steer.
