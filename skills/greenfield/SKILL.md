@@ -17,13 +17,13 @@ Start from what the thing is for and who uses it, then design the best way to do
 - Fix what you find broken inside the work as part of the work, without asking first or filing it for later.
 - Keep every behavior, rule, and fact that still matters. A rewrite that drops one by accident is a defect, so your reply names anything you left out on purpose.
 
-The one exception: before a change breaks something other people or running systems depend on, such as a published interface, a live configuration, or stored data, tell the user what will break and get their yes. Design and build the rest meanwhile.
+The one exception: before a change breaks something other people or running systems depend on, such as a published interface, a live configuration, or stored data, tell the user what will break and get their yes. Design and build the rest meanwhile. If they say no, keep that one thing working and stay in this mode for the rest.
 
 ## Write as if it is the first version
 
 A document, skill, comment, or piece of code you build describes what is, because its reader never saw the old one. "Caches API responses for 5 minutes" is right. "Now caches responses" and "replaces the old polling approach" are not.
 
-This rule covers only what you build. Replies to the user, commit messages, pull request text, changelogs, and decision records exist to say what changed and why, so they say it.
+This rule covers only what you build. Replies to the user, commit messages, pull request text, changelogs, migration guides, and decision records exist to say what changed and why, so they say it.
 
 ## Scope
 
